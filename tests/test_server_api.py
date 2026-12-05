@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import httpx
 import pytest
+from anyio import CancelScope
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
 
 from spiremind import config as config_module
@@ -13,6 +16,7 @@ from spiremind.agent.session import AgentSession
 from spiremind.config import Config, GameConfig
 from spiremind.domain.decision import EnvironmentError
 from spiremind.server.app import create_app
+from spiremind.server.stream import stream_session_events
 from tests.helpers import MockEnvironment, demo_states
 
 
@@ -111,6 +115,32 @@ def test_session_observe_step_runs_and_websocket(api_app) -> None:
             ws.send_text("ping")
             pong = ws.receive_json()
             assert pong["type"] == "pong"
+
+
+async def test_websocket_disconnect_can_overlap_cancellation(api_app) -> None:
+    app, _, _, _ = api_app
+    session = app.state.ctx.session
+    events = iter(({"type": "websocket.connect"}, {"type": "websocket.disconnect", "code": 1000}))
+    loop = asyncio.get_running_loop()
+
+    with CancelScope() as scope:
+
+        async def receive():
+            event = next(events)
+            if event["type"] == "websocket.disconnect":
+                reader = asyncio.current_task()
+                assert reader is not None
+                # Cancel after the disconnect wakes the stream, while it is joining its tasks.
+                reader.add_done_callback(lambda _: loop.call_soon(scope.cancel))
+            return event
+
+        async def send(_message):
+            pass
+
+        await stream_session_events(WebSocket({"type": "websocket"}, receive, send), session)
+
+    assert scope.cancelled_caught
+    assert not session._subscribers
 
 
 @pytest.mark.parametrize("error", [EnvironmentError, httpx.ConnectError])
