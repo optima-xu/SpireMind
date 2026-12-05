@@ -137,6 +137,10 @@ def test_trace_reader_parses_legacy_states_and_decisions_and_rejects_traversal(t
 
     with pytest.raises(ValueError, match="Invalid attempt_id"):
         reader.get_run("../secrets")
+    with pytest.raises(ValueError, match="Invalid attempt_id"):
+        reader.get_run(legacy.name + "\n")
+    with pytest.raises(ValueError, match="Invalid attempt_id"):
+        TraceWriter(tmp_path, "invalid", attempt_id="")
 
     with pytest.raises(FileNotFoundError):
         reader.get_run("20261003T120930-ffffffff")

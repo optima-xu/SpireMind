@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -13,9 +14,20 @@ from typing import Any
 from uuid import uuid4
 
 from spiremind.config import safe_extra_body
-from spiremind.domain.safety import replace_file
 
 ATTEMPT_RE = re.compile(r"^\d{8}T\d{6}-[a-f0-9]{8}$")
+
+
+def replace_file(temporary: Path, target: Path) -> None:
+    """Atomic replace that tolerates Windows briefly locking the target (antivirus, indexers)."""
+    for attempt in range(5):
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.01 * 2**attempt)
 
 
 def package_version() -> str:
@@ -94,8 +106,10 @@ class TraceWriter:
     ) -> None:
         self.root = Path(root)
         self.mode = mode
-        self.attempt_id = attempt_id or f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
-        self.path = self.root / self.attempt_id
+        self.attempt_id = (
+            attempt_id if attempt_id is not None else f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
+        )
+        self.path = _attempt_dir(self.root, self.attempt_id)
         self.path.mkdir(parents=True, exist_ok=True)
         self._steps_path = self.path / "steps.jsonl"
         self.steps_written = 0
@@ -146,12 +160,16 @@ class TraceReader:
     """Reads both new `steps.jsonl` traces and legacy `states.jsonl + decisions.jsonl` runs."""
 
     def __init__(self, root: Path | str) -> None:
-        self.root = Path(root)
+        self.root = Path(root).resolve()
 
     def _run_dirs(self) -> list[Path]:
         if not self.root.exists():
             return []
-        dirs = [p for p in self.root.iterdir() if p.is_dir() and ATTEMPT_RE.match(p.name)]
+        dirs = [
+            path
+            for path in self.root.iterdir()
+            if ATTEMPT_RE.fullmatch(path.name) and path.is_dir() and path.resolve().parent == self.root
+        ]
         return sorted(dirs, key=lambda p: p.name, reverse=True)
 
     @staticmethod
@@ -240,9 +258,7 @@ class TraceReader:
         return [self._summarize_dir(run_dir) for run_dir in self._run_dirs()[:limit]]
 
     def get_run(self, attempt_id: str) -> dict[str, Any]:
-        if not ATTEMPT_RE.match(attempt_id):
-            raise ValueError(f"Invalid attempt_id: {attempt_id}")
-        run_dir = self.root / attempt_id
+        run_dir = _attempt_dir(self.root, attempt_id)
         if not run_dir.is_dir():
             raise FileNotFoundError(attempt_id)
 
@@ -322,3 +338,13 @@ class TraceReader:
             "summary": summary_data,
             "steps": steps,
         }
+
+
+def _attempt_dir(root: Path, attempt_id: str) -> Path:
+    root = root.resolve()
+    if not ATTEMPT_RE.fullmatch(attempt_id):
+        raise ValueError(f"Invalid attempt_id: {attempt_id}")
+    path = root / attempt_id
+    if path.resolve().parent != root:
+        raise ValueError(f"Invalid attempt directory: {attempt_id}")
+    return path

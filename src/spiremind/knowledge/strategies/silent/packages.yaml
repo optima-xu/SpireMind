@@ -36,10 +36,10 @@
   - prepared
   - acrobatics
   - dagger_throw
+  - calculated_gamble
   payoffs:
   - reflex
   - tactician
-  - sneaky_strike
   - master_planner
   goals:
   - discard
@@ -58,14 +58,14 @@
   archetype: poison
   strong_signals:
   - noxious_fumes
-  - catalyst
+  - accelerant
   enablers:
   - deadly_poison
   - bouncing_flask
   - noxious_fumes
   payoffs:
-  - catalyst
-  - noxious_fumes
+  - accelerant
+  - outbreak
   goals:
   - poison
   - survive_and_improve_deck

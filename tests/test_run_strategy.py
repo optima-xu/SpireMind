@@ -1,10 +1,10 @@
-from spiremind.agent.context import DeckAnalyzer
+from spiremind.agent.deck import DeckAnalyzer
 from spiremind.agent.policies import RunStrategy
 from spiremind.domain.decision import MemoryContext
 from spiremind.domain.state import Action, ActionKind, Card, GameState, PublicFacts, RunState, Scene
 from spiremind.knowledge.loader import StrategyLibrary
 
-MEMORY = MemoryContext(snapshot_id="test", run={}, working={}, skills=())
+MEMORY = MemoryContext(run={}, working={})
 
 
 def test_shop_task_makes_no_purchase_a_first_class_option() -> None:
@@ -96,3 +96,22 @@ def test_deck_analyzer_recognizes_power_and_explicit_energy_roles() -> None:
     assert analysis["needs"]["scaling"] == 0
     assert analysis["needs"]["energy"] == 0
     assert {"scaling", "energy"} <= set(analysis["strengths"])
+
+
+def test_bash_and_void_do_not_fill_scaling_or_energy_needs() -> None:
+    deck = (
+        Card(id="bash", type="attack", values=PublicFacts.of({"Damage": 8, "VulnerablePower": 2})),
+        Card(id="void", type="status", values=PublicFacts.of({"Energy": 1})),
+    )
+    state = GameState(
+        scene=Scene.CARD_REWARD,
+        run=RunState(character="ironclad", hp=80, max_hp=80, deck=deck),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+
+    analysis = DeckAnalyzer(StrategyLibrary()).analyze(state)
+    assert analysis["needs"]["scaling"] == 1
+    assert analysis["needs"]["energy"] == 1
+    assert analysis["elite_readiness"] == 0.25

@@ -1,71 +1,47 @@
-# SpireMind 架构设计 / Architecture
+# SpireMind 架构
 
-## 分层依赖 (Acyclic Package DAG)
+## 模块职责
 
-`src/spiremind/` 采用严格的**单向无环依赖分层**（由 [tests/test_architecture_clean.py](../tests/test_architecture_clean.py) 自动检查）：
-
-```text
-config
-  └─> domain
-        ├─> knowledge
-        ├─> bridge    (+ config)
-        ├─> llm       (+ config)
-        └─> storage   (+ config)
-              └─> agent (+ config, knowledge, bridge, llm, storage)
-                    └─> server (+ config, bridge, llm, storage)
-                          └─> cli
-```
+Web 控制台和 CLI 共用一个 `AgentSession`。包层级和模块导入环由 [tests/test_architecture_clean.py](../tests/test_architecture_clean.py) 检查。
 
 | 模块 | 核心职责 |
 | --- | --- |
-| `config.py` | `Config` / `ModelConfig` / `GameConfig` / `RuntimeConfig` / `StrategyConfig` / `ServerConfig`，`PROVIDER_PRESETS`，`.env` 读写，API Key 掩码与脱敏配置导出，原子写回 `config.local.toml`。 |
-| `domain/` | 不可变 `GameState` / `Action` / `ActionResult` / `Decision`、`Scene` / `ActionKind`、状态转移校验 `verify_transition`、场景归属路由 `owner_for`、运行时硬约束 `ActionValidator` / `ProgressGuard`。 |
-| `knowledge/` | `EnemyKnowledge`（`enemies/v0.111.0.json`）、`StrategyLibrary`（`strategies/*/packages.yaml`）及语义版本匹配。 |
-| `bridge/` | `normalize` 将 STS2AIMCP `/v2` 原始响应转为不可变 `GameState`；`MCPEnvironment` 管理 `/v2/decision/current`、`/v2/decision/wait`、`/v2/decision/act` 与可选待处理动作租约（pending journal）；`probe_bridge` 执行只读健康诊断。 |
-| `llm/` | `OpenAIProvider`（兼容 Chat Completions，内置 `calculator.py` 确定性算术沙盒工具调用循环）与 `probe_llm`。 |
-| `storage/` | `TraceWriter` 写入结构化 `manifest.json`、`steps.jsonl`、`progress.json`、`summary.json`；`TraceReader` 同时支持读取新版 `steps_v2` (`steps.jsonl`) 与旧版 `legacy_v1` (`states.jsonl` + `decisions.jsonl`)，校验 `attempt_id` 格式防止路径穿越并容忍尾部残行。 |
-| `agent/` | `mechanics/`（`effects.py` 纯卡牌/遗物数值解析与即时效果核验，`planner.py` 有界生存/斩杀搜索与全量 `assess`）、`context.py`（牌组分析、路线视野、Token 预算 `ContextCompiler`、纯内存 `RunTracker`）、`policies.py`（`CombatStrategy` / `RunStrategy` / `MapStrategy` / `EventStrategy` + `DecisionFrame` 动作约束）、`session.py`（统一驱动 Web 与 CLI 的异步 `AgentSession`）。 |
-| `server/` | FastAPI 工厂 `create_app`、`routes.py`（REST 控制、配置读取/保存、Doctor 诊断、历史轨迹查询）、`stream.py`（`/api/ws` 实时状态/决策事件推送）与 `web/dist/` 静态 SPA 托管。 |
-| `cli.py` | 暴露 `ui`（默认）、`play`、`doctor` 三个子命令。 |
+| `config.py` | 读取配置和密钥，写回本地设置并生成脱敏快照。 |
+| `domain/` | 定义不可变状态、动作和决策，校验合法动作与状态转移，用 `ProgressGuard` 限制重复动作。 |
+| `bridge/` | 将 STS2AIMCP 的观测归一化为 `GameState`，提交动作并对账待处理回执。 |
+| `knowledge/` | 按版本提供静态卡牌事实、敌人机制和角色策略包。 |
+| `agent/session.py` | 管理桥接握手、会话状态、决策循环和轨迹。 |
+| `agent/policies.py`、`mechanics/` | 按场景路由，计算可验证的战斗结果，执行规则或调用模型。 |
+| `agent/tracker.py`、`deck.py`、`route.py` | 维护本局计划、分析牌组、汇总可见路线。 |
+| `agent/prompt.py`、`views.py` | 生成状态视图，按预算组装模型所需的上下文。 |
+| `llm/` | 调用兼容 Chat Completions 的模型，执行有轮次上限的算术工具调用。 |
+| `storage/` | 写入逐步轨迹和终局汇总，读取新旧格式的回放。 |
+| `server/`、`cli.py` | 提供 REST、`/api/ws`、Web 控制台和 `ui`、`play`、`doctor` 命令。 |
 
----
-
-## 决策执行闭环 (`AgentSession`)
+## 决策循环
 
 ```mermaid
 flowchart TD
-    Observe["env.observe() 读取稳定状态"] --> Scene{"主菜单 / 选人?"}
-    Scene -->|是| Lifecycle["lifecycle_decision()"]
-    Scene -->|否| Track["RunTracker + DeckAnalyzer 更新对局上下文"]
-    Track --> Frame["DecisionFrame.prepare()<br/>计算 combat_assessment 并过滤已知致命自伤动作"]
-    Frame --> Policy{"规则能直接证明?"}
-    Policy -->|是| Action["确定性策略动作 (policy_rule)"]
-    Policy -->|否| LLM["Scene Strategy + ContextCompiler + LLM / Calculator"]
-    LLM --> Fallback{"LLM 异常且允许保底?"}
-    Fallback -->|是| Safe["conservative_choice() 保底"]
-    Fallback -->|否| Chosen["LLM 选中合法 action_id"]
-    Lifecycle --> Validate["ActionValidator + Frame.validate"]
-    Action --> Validate
-    Safe --> Validate
-    Chosen --> Validate
-    Validate --> Execute["env.execute() 提交单步动作"]
-    Execute --> After["env.observe() -> verify_transition()"]
-    After --> Emit["写入 steps.jsonl 并通过 WebSocket 广播 step_record"]
-    Emit --> Observe
+    Connect["桥接握手与卡牌同步"] --> Observe["读取稳定状态"]
+    Observe --> Frame["更新本局上下文并筛选动作"]
+    Frame --> Decide{"规则可确定动作？"}
+    Decide -->|是| Execute["校验并执行单个动作"]
+    Decide -->|否| Policy["模型选项或规则保底"]
+    Policy --> Execute
+    Execute --> Record["重读状态、核验并记录结果"]
+    Record --> Observe
 ```
 
-### 安全边界
+每个桥接连接先通过 `health()` 确认协议与游戏版本。静态卡牌库保存在 `<runs_dir>/cards.sqlite`，按游戏版本和模组版本校验，在缺失、损坏或版本变化时重新导出。同步失败时控制台会提示降级，会话继续使用实时事实。卡牌库为提示词、牌组分析和策略更新校验提供数据。
 
-1. **动作集合由游戏桥接锁定**：策略与模型只能返回 `state.legal_actions` 中已存在的 `action.id`，不能编造卡牌、目标或参数。
-2. **未知不冒充已知**：当出现未建模的能力/卡牌效果或抽牌随机性时，确定性搜索会停止在安全边界内并将未知项保留在评估摘要中，不覆盖模型判断。
-3. **单步推进与立即重观察**：即使搜索找到了多步斩杀/生存序列，每步也只执行第一个动作，在真实下一次状态到来后重新计算。
+主菜单和选人由生命周期规则处理。对局中，战斗评估按当前决策、候选动作与回合掉血标记复用，牌组分析按观测结果和卡牌库版本复用。模型从筛选后的 `action_id` 中选择。战斗评估会标出未建模的能力和遗物，遇到不支持的版本时仍提供实时预览。
 
----
+动作发出后，桥接恢复只重试读取稳定状态，核验后把原决策与回执写入同一条轨迹。`ProgressGuard` 根据游戏状态识别重复动作。模型重试与 JSON 修复共享同一次决策的算术轮次上限，失败请求已消耗的 token 也计入运行预算。
 
-## 前后端通信与回放存储
+## 控制台与回放
 
-- **端口分离**：游戏模组 bridge 默认监听 `127.0.0.1:8080`；SpireMind 后端监听 `127.0.0.1:8765`。开发模式 (`vite dev`) 通过 `web/vite.config.ts` 将 `/api` 与 `/api/ws` 代理到 `8765`；生产模式由 FastAPI 直接托管构建好的 `web/dist/`。
-- **日志格式 (`runs/<attempt_id>/`)**：
-  - `manifest.json`：创建时间、模式与脱敏后配置快照；
-  - `steps.jsonl`：每行一条完整自包含步骤快照（`state`、`decision`、`combat_assessment`、`run_context`、`receipt`、`verify_ok`、`latency_ms`、token 统计）；
-  - `progress.json` / `summary.json`：运行中状态与终局汇总。
+游戏桥接默认使用 `127.0.0.1:8080`，SpireMind 后端默认使用 `127.0.0.1:8765`。Vite 在开发时代理 API 和 WebSocket。FastAPI 从工作区或 wheel 托管构建好的前端。
+
+设置成功写入磁盘后才更新会话。界面提交的新密钥存入 `.env`，配置和轨迹使用脱敏内容。
+
+每局的 `manifest.json` 保存脱敏配置，`steps.jsonl` 逐行保存状态、决策、算术结果、动作回执和 token 用量，`progress.json` 与 `summary.json` 保存进度和结果。回放也支持使用 `states.jsonl` 与 `decisions.jsonl` 的旧轨迹。

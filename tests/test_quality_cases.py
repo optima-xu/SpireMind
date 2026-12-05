@@ -32,7 +32,7 @@ async def test_labeled_quality_cases_pass_all_oracles() -> None:
 
     for case in cases:
         state = GameState.model_validate(case["state"])
-        frame = DecisionFrame.prepare(state, MemoryContext("offline", {}, {}, ()))
+        frame = DecisionFrame.prepare(state, MemoryContext(run={}, working={}))
         decision = await router.route(state).decide(frame.policy_state, frame.memory)
         frame.validate(decision)
         assert decision.action.id in set(case["expected_actions"]), case["id"]

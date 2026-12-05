@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from spiremind import config as config_module
 from spiremind.agent.session import AgentSession
 from spiremind.config import Config, GameConfig
+from spiremind.domain.decision import EnvironmentError
 from spiremind.server.app import create_app
 from tests.helpers import MockEnvironment, demo_states
 
@@ -108,3 +111,58 @@ def test_session_observe_step_runs_and_websocket(api_app) -> None:
             ws.send_text("ping")
             pong = ws.receive_json()
             assert pong["type"] == "pong"
+
+
+@pytest.mark.parametrize("error", [EnvironmentError, httpx.ConnectError])
+def test_bridge_failures_report_service_unavailable(api_app, monkeypatch: pytest.MonkeyPatch, error) -> None:
+    app, env, _, _ = api_app
+
+    async def unavailable():
+        raise error("bridge unavailable")
+
+    monkeypatch.setattr(env, "observe", unavailable)
+    with TestClient(app) as client:
+        assert client.get("/api/bridge/observe").status_code == 503
+        assert client.post("/api/session/start", json={"policy": "rules"}).status_code == 503
+        assert client.post("/api/session/attach", json={"policy": "rules"}).status_code == 503
+        assert client.post("/api/session/step", json={"policy": "rules"}).status_code == 503
+
+
+def test_failed_settings_save_preserves_disk_and_running_config(api_app, monkeypatch: pytest.MonkeyPatch):
+    app, _, cfg_path, env_path = api_app
+    original_write = config_module._atomic_write
+
+    def deny_env_write(path: Path, content: bytes) -> None:
+        if path == env_path:
+            raise PermissionError("locked env file")
+        original_write(path, content)
+
+    with TestClient(app) as client:
+        assert client.put("/api/settings", json={"game": {"ascension": 5}}).status_code == 200
+        original = cfg_path.read_bytes()
+        monkeypatch.setattr(config_module, "_atomic_write", deny_env_write)
+        response = client.put("/api/settings", json={"game": {"ascension": 6}, "new_api_key": "test-secret"})
+
+        assert response.status_code == 500
+        assert cfg_path.read_bytes() == original
+        assert app.state.ctx.config.game.ascension == app.state.ctx.session.config.game.ascension == 5
+
+
+def test_invalid_settings_and_start_requests_leave_no_side_effects_or_secret_echo(api_app):
+    app, _, cfg_path, _ = api_app
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/settings", json={"game": {"ascension": 6}, "new_api_key": "invalid\nplaintext"}
+        )
+        assert response.status_code == 400
+        assert not cfg_path.exists()
+        assert app.state.ctx.session.config.game.ascension == 0
+
+        response = client.put("/api/settings", json={"new_api_key": {"value": "private-placeholder"}})
+        assert response.status_code == 422
+        assert "private-placeholder" not in response.text
+        assert client.post("/api/session/start", json={"ascension": 21}).status_code == 400
+        endpoint = "https://user:private-placeholder@example.test"
+        response = client.put("/api/settings", json={"model": {"base_url": endpoint}})
+        assert response.status_code == 422 and "private-placeholder" not in response.text
+        assert client.post("/api/doctor/bridge", json={"base_url": endpoint}).status_code == 422

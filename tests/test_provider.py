@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from spiremind.config import ModelConfig
-from spiremind.domain.decision import AgentContext, ProviderError, RequestBudget
+from spiremind.domain.decision import AgentContext, ProviderError
 from spiremind.llm.calculator import CalculatorError, calculate, execute_calculator
 from spiremind.llm.client import OpenAIProvider
 
@@ -60,6 +60,7 @@ def test_calculator_evaluates_arithmetic_and_rejects_code():
         {"expression": "48-11", "result": "37"},
         {"expression": "2 ** 4", "error": "unsupported_expression"},
     ]
+    assert execute_calculator('{"action_ids":["stale-action"]}') == [{"error": "invalid_arguments"}]
 
 
 async def test_required_calculator_tool_round_trip(settings):
@@ -283,7 +284,7 @@ async def test_missing_usage_is_estimated_for_runtime_budget(settings):
     await provider.close()
 
 
-async def test_bad_numeric_forecast_is_repaired_once_using_bound_tool_results(monkeypatch):
+async def test_invalid_reply_is_repaired_once_keeping_tool_results(monkeypatch):
     monkeypatch.setenv("ROBUSTNESS_TEST_KEY", "test-key")
     provider_settings = ModelConfig(
         model="test", api_key_env="ROBUSTNESS_TEST_KEY", attempts=2, max_tokens=128
@@ -293,16 +294,6 @@ async def test_bad_numeric_forecast_is_repaired_once_using_bound_tool_results(mo
         pass
 
     monkeypatch.setattr("spiremind.llm.client.asyncio.sleep", no_sleep)
-    facts = (
-        {
-            "action_id": "A",
-            "revision": 5,
-            "decision_id": "d",
-            "forecast": {"live_block": 8},
-            "effects_complete": True,
-        },
-    )
-    context = AgentContext("x", "Choose", "Use current facts", 20, (), (), facts)
     calls = []
 
     def wire_answer(choice):
@@ -324,33 +315,99 @@ async def test_bad_numeric_forecast_is_repaired_once_using_bound_tool_results(mo
                         {
                             "id": "calc",
                             "type": "function",
-                            "function": {"name": "calculate", "arguments": '{"action_ids":["A"]}'},
+                            "function": {"name": "calculate", "arguments": '{"expressions":["5+3"]}'},
                         }
                     ]
                 },
             }
             return httpx.Response(200, json=data)
-        if len(calls) == 3:
-            assert body["tool_choice"] == "auto"
-            assert sum(m["role"] == "tool" for m in body["messages"]) == 1
-        value = 11 if len(calls) == 2 else 8
-        return httpx.Response(
-            200,
-            json=wire_answer(
-                {
-                    "action_id": "A",
-                    "reason": "Current Block preview",
-                    "confidence": 0.9,
-                    "forecast": {"live_block": value},
-                }
-            ),
-        )
+        if len(calls) == 2:  # invalid action id after the tool round
+            return httpx.Response(
+                200, json=wire_answer({"action_id": "NOPE", "reason": "x", "confidence": 0.9})
+            )
+        assert body["messages"][-1]["role"] == "user"
+        assert '"A"' in body["messages"][-1]["content"]
+        assert sum(m["role"] == "tool" for m in body["messages"]) == 1
+        return httpx.Response(200, json=wire_answer({"action_id": "A", "reason": "ok", "confidence": 0.9}))
 
     provider = OpenAIProvider(provider_settings, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    result = await provider.choose(context, {"A"})
-    assert result.choice.forecast == {"live_block": 8}
+    result = await provider.choose(CTX, {"A"})
+    assert result.choice.action_id == "A"
     assert provider.calculator_calls == provider.invalid_responses == 1
     assert provider.calls == 3
+    await provider.close()
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+async def test_calculator_round_limit_follows_config(monkeypatch, attempts):
+    monkeypatch.setenv("ROBUSTNESS_TEST_KEY", "test-key")
+    limited = ModelConfig(
+        model="test",
+        api_key_env="ROBUSTNESS_TEST_KEY",
+        attempts=attempts,
+        max_tokens=128,
+        calculator_max_rounds=1,
+    )
+
+    async def no_sleep(_):
+        pass
+
+    monkeypatch.setattr("spiremind.llm.client.asyncio.sleep", no_sleep)
+    tool_call = {
+        "model": "test",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "calc",
+                            "type": "function",
+                            "function": {"name": "calculate", "arguments": '{"expressions":["1+1"]}'},
+                        }
+                    ]
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+    }
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=tool_call)
+
+    provider = OpenAIProvider(limited, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(ProviderError, match="invalid_model_response") as error:
+        await provider.choose(CTX, {"A"})
+    assert len(requests) == attempts + 1
+    assert provider.calculator_calls == 1
+    assert (error.value.input_tokens, error.value.output_tokens) == (20 * len(requests), 5 * len(requests))
+    await provider.close()
+
+
+async def test_keyless_endpoint_and_unset_output_cap_keep_the_wire_contract(monkeypatch, settings):
+    monkeypatch.setattr("spiremind.llm.client.read_api_key", lambda *_: "")
+    data = response({"action_id": "A", "confidence": 0.9, "reason": "ok"})
+    data.pop("usage")
+    settings = settings.model_copy(
+        update={
+            "max_tokens": None,
+            "extra_body": {"tools": [], "stream": True, "messages": [], "api_key": "x"},
+        }
+    )
+
+    def handler(request):
+        wire = json.loads(request.content)
+        assert "authorization" not in request.headers
+        assert wire["messages"] and wire["stream"] is False
+        assert "api_key" not in wire and "tools" not in wire and "max_tokens" not in wire
+        return httpx.Response(200, json=data)
+
+    provider = OpenAIProvider(settings, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    result = await provider.choose(CTX, {"A"})
+    assert result.choice.action_id == "A"
+    assert result.output_tokens > 0
     await provider.close()
 
 
@@ -358,17 +415,14 @@ async def test_bad_numeric_forecast_is_repaired_once_using_bound_tool_results(mo
 async def test_http_rejection_is_not_recorded_as_fabricated_billed_tokens(monkeypatch, status):
     monkeypatch.setenv("ROBUSTNESS_TEST_KEY", "test-key")
     settings = ModelConfig(model="test", api_key_env="ROBUSTNESS_TEST_KEY", attempts=1, max_tokens=128)
-    budget = RequestBudget(2, 10000)
     provider = OpenAIProvider(
         settings,
         httpx.AsyncClient(
             transport=httpx.MockTransport(lambda req: httpx.Response(status, text="private body"))
         ),
-        budget,
     )
     with pytest.raises(ProviderError):
         await provider.choose(AgentContext("x", "Choose", "A", 20, (), ()), {"A"})
-    assert budget.requests == 1 and budget.tokens == 0
     assert provider.input_tokens == provider.output_tokens == 0
     assert provider.request_records[0]["http_status"] == status
     await provider.close()

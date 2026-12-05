@@ -1,62 +1,14 @@
-"""Action validation, multi-selection loop guards, bounded LRU cache, and atomic file replacement."""
+"""Action validation and loop guards (multi-selection tracking, repeated state/action cycles)."""
 
 from __future__ import annotations
 
-import time
-from collections import Counter, OrderedDict
-from typing import Generic, TypeVar
+import hashlib
+from collections import Counter
 
-from spiremind.domain.decision import EnvironmentError, StaleDecision
+from spiremind.domain.decision import StaleDecision
 from spiremind.domain.state import Action, ActionKind, GameState, PublicFacts, Scene
 
-# --- from core/files.py ---
-
-
-def replace_file(temporary, target):
-    for attempt in range(5):
-        try:
-            temporary.replace(target)
-            return
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.01 * 2**attempt)
-
-
-# --- from core/cache.py ---
-
-K = TypeVar("K")
-V = TypeVar("V")
-
-
-class LRU(Generic[K, V]):
-    def __init__(self, capacity: int):
-        self.capacity = capacity
-        self.values: OrderedDict[K, V] = OrderedDict()
-        self.hits = self.misses = 0
-
-    def get(self, key: K) -> tuple[bool, V | None]:
-        if key not in self.values:
-            self.misses += 1
-            return False, None
-        self.hits += 1
-        self.values.move_to_end(key)
-        return True, self.values[key]
-
-    def put(self, key: K, value: V) -> None:
-        self.values[key] = value
-        self.values.move_to_end(key)
-        while len(self.values) > self.capacity:
-            self.values.popitem(last=False)
-
-    def clear(self) -> None:
-        self.values.clear()
-
-    def stats(self) -> dict:
-        return dict(hits=self.hits, misses=self.misses, size=len(self.values), capacity=self.capacity)
-
-
-# --- from core/validation.py ---
+MAX_VERIFIED_REPEATS = 3
 
 
 class ActionValidator:
@@ -69,16 +21,24 @@ class ActionValidator:
             raise ValueError("Action is not an exact member of current legal actions")
 
 
-# --- from decision/progress.py ---
-
-
-class NoProgress(EnvironmentError):
+class NoProgress(RuntimeError):
     """A repeated state/action cycle must stop instead of consuming an entire budget."""
+
+
+def state_fingerprint(state: GameState) -> str:
+    """Identity of a situation independent of the bridge's per-observation decision counters.
+
+    The bridge hands out a fresh ``decision_id`` / ``revision`` on every observation, so a loop is
+    only visible when everything *except* those counters repeats.
+    """
+    payload = state.model_dump_json(exclude={"decision_id", "revision", "legal_actions"})
+    actions = "|".join(action.id for action in state.legal_actions)
+    return hashlib.sha1(f"{payload}#{actions}".encode(), usedforsecurity=False).hexdigest()
 
 
 class ProgressGuard:
     def __init__(self):
-        self.completed = Counter()
+        self.completed: Counter[tuple[str, str]] = Counter()
         self.selection_key = None
         self.selected: set[str] = set()
 
@@ -105,10 +65,11 @@ class ProgressGuard:
         self.selection_key = key
         if self.selected and len(self.selected) > facts.get("selected_count", 0):
             self.selected.clear()  # External edits/unknown transitions invalidate inference.
+        fingerprint = state_fingerprint(state)
         actions = tuple(
             a
             for a in state.legal_actions
-            if self.completed[(state.decision_id, a.id)] < 3
+            if self.completed[(fingerprint, a.id)] < MAX_VERIFIED_REPEATS
             and not (key and a.kind == ActionKind.SELECT_CARD and (a.card_id or a.id) in self.selected)
         )
         if state.legal_actions and not actions:
@@ -121,7 +82,7 @@ class ProgressGuard:
         return state.model_copy(update={"legal_actions": actions, "scene_facts": PublicFacts.of(facts)})
 
     def confirmed(self, before: GameState, action: Action, after: GameState):
-        self.completed[(before.decision_id, action.id)] += 1
+        self.completed[(state_fingerprint(before), action.id)] += 1
         key = self.selection_scope(before)
         if not key or key != self.selection_scope(after):
             self.selection_key = None

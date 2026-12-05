@@ -21,8 +21,6 @@ from spiremind.domain.state import (
     Scene,
 )
 
-# --- from adapters/game/normalize.py ---
-
 PHASES = {
     "combat": Scene.COMBAT,
     "combat_selection": Scene.CARD_SELECTION,

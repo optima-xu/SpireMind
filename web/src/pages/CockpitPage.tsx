@@ -268,6 +268,15 @@ export function CockpitPage({
           <div className="break-all">{actionError || snapshot.last_error}</div>
         </div>
       )}
+      {snapshot.catalog_warning && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-sm text-amber-200"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <span className="break-words">{snapshot.catalog_warning}</span>
+        </div>
+      )}
 
       {/* Historical Inspection Banner */}
       {selectedStep && (

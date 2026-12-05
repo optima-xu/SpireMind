@@ -9,7 +9,8 @@
   - unleash
   enablers:
   - bodyguard
-  - summon
+  - afterlife
+  - reanimate
   payoffs:
   - unleash
   goals:
@@ -29,11 +30,13 @@
   archetype: doom
   strong_signals:
   - countdown
+  - end_of_days
   enablers:
   - countdown
-  - doom
+  - blight_strike
+  - scourge
   payoffs:
-  - countdown
+  - end_of_days
   goals:
   - doom
   - survive_and_improve_deck

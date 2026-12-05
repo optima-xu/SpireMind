@@ -6,13 +6,9 @@ import math
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
-from typing import Literal
 
 from spiremind.domain.state import ActionKind, Scene
-from spiremind.knowledge.loader import version_matches
-
-# --- from decision/mechanics/resources.py ---
+from spiremind.knowledge.loader import supported_version
 
 
 def spend_and_gain(hp, energy, max_hp, effects):
@@ -26,8 +22,6 @@ def spend_and_gain(hp, energy, max_hp, effects):
     healed = remaining_hp + effects.get("heal", 0)
     return min(max_hp or healed, healed), energy - cost + effects.get("energy_gain", 0)
 
-
-# --- from decision/mechanics/effects.py ---
 
 _parsed = ContextVar("combat_public_facts", default=None)
 
@@ -123,6 +117,19 @@ UNMODELED_CARD_EFFECTS = {
     "true_grit",  # Exhausts another card, possibly one in the proposed plan.
 }
 
+# These cards act while held, even when there is no legal action for them.
+UNMODELED_HAND_EFFECTS = {
+    "bad_luck",
+    "beckon",
+    "burn",
+    "decay",
+    "infection",
+    "normality",
+    "regret",
+    "toxic",
+    "wither",
+}
+
 
 def numeric(value):
     return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
@@ -151,16 +158,21 @@ def plow_stun_threshold(enemy):
     return threshold
 
 
-def known_target_effects(enemy):
-    return all(
-        p.id in KNOWN_TARGET_POWERS and (p.id != "plow_power" or plow_stun_threshold(enemy) is not None)
+def unmodeled_target_powers(enemy):
+    return [
+        p.id
         for p in enemy.powers
-    )
+        if p.id not in KNOWN_TARGET_POWERS or (p.id == "plow_power" and plow_stun_threshold(enemy) is None)
+    ]
+
+
+def known_target_effects(enemy):
+    return not unmodeled_target_powers(enemy)
 
 
 def remaining_card_plays(state):
     """Only the exact v0.111.x Ringing restriction is interpreted here."""
-    if not state.combat or not version_matches("0.111.x", state.game_version):
+    if not state.combat or not supported_version(state.game_version):
         return None
     if not any(p.id == "ringing_power" and p.amount == 1 for p in state.combat.powers):
         return None
@@ -328,6 +340,8 @@ def card_resources(card, combat=None, target_index=None):
     immediate_draw = (
         0 if draw_blocked or card.type.lower() == "power" else max(0, numeric(values.get("Cards")) or 0)
     )
+    if combat and not draw_blocked and (numeric(values.get("VulnerablePower")) or 0) > 0:
+        immediate_draw += player_power_amount(combat, "vicious_power")
     cruelty = max(0, numeric(values.get("CrueltyPower")) or 0) / 100
     return {
         "hp_loss": max(0, numeric(values.get("HpLoss")) or 0),
@@ -342,6 +356,7 @@ def card_resources(card, combat=None, target_index=None):
             tainted is not None
             and not unmodeled_values
             and not unknown_target_resources
+            and card.star_cost in {None, 0}
             and card.id not in UNMODELED_CARD_EFFECTS
             and not missing_affliction
             and not unknown_player_power
@@ -357,7 +372,7 @@ def player_power_amount(combat, identity):
 
 
 def end_turn_block(state):
-    if not state.combat or not version_matches("0.111.x", state.game_version):
+    if not state.combat or not supported_version(state.game_version):
         return 0
     return math.floor(max(0, player_power_amount(state.combat, "plating_power")))
 
@@ -421,9 +436,6 @@ def simple_damage(card, enemy, *, lost_hp_this_turn=False, target_index=None, cr
     }
 
 
-# --- from decision/mechanics/action_facts.py ---
-
-
 def action_evaluations(state, assessment=None, *, facts_loader=None):
     if not state.combat:
         return ()
@@ -471,15 +483,15 @@ def action_evaluations(state, assessment=None, *, facts_loader=None):
     return tuple(result)
 
 
-# --- from decision/mechanics/setup.py ---
-
-SAFE_RAGE_RELICS = {
+KNOWN_COMBAT_RELICS = {
     "burning_blood",
     "winged_boots",
     "gremlin_horn",
     "gorget",
     "toasty_mittens",
     "sparkling_rouge",
+    "stone_humidifier",
+    "war_paint",
 }
 SAFE_RAGE_PLAYER_POWERS = KNOWN_PLAYER_POWERS | {"surrounded_power", "unmovable_power"}
 SAFE_RAGE_ENEMY_POWERS = KNOWN_TARGET_POWERS | {
@@ -501,12 +513,12 @@ def free_rage_action(state):
         state.scene != Scene.COMBAT
         or not combat
         or state.run.hp <= 0
-        or not version_matches("0.111.x", state.game_version)
+        or not supported_version(state.game_version)
         or remaining_card_plays(state) is not None
         or any(card.id == "normality" for card in combat.hand)
         or any(p.id not in SAFE_RAGE_PLAYER_POWERS for p in combat.powers)
         or any(p.id not in SAFE_RAGE_ENEMY_POWERS for e in combat.enemies if e.alive for p in e.powers)
-        or any(relic.id not in SAFE_RAGE_RELICS for relic in state.run.relics)
+        or any(relic.id not in KNOWN_COMBAT_RELICS for relic in state.run.relics)
         or sum(incoming_from(e) for e in combat.enemies) <= combat.block + end_turn_block(state)
     ):
         return None
@@ -537,63 +549,3 @@ def free_rage_action(state):
         ):
             return action
     return None
-
-
-# --- from decision/mechanics/verification.py ---
-
-
-@dataclass(frozen=True)
-class EffectVerification:
-    status: Literal["unknown", "confirmed", "conflict"] = "unknown"
-    expected: dict[str, int] = field(default_factory=dict)
-    observed: dict[str, int] = field(default_factory=dict)
-    reason: str = "unsupported_or_incomplete_effects"
-
-
-def verify_effect(before, action, after):
-    old, new = before.combat, after.combat
-    if (
-        action.kind != ActionKind.PLAY_CARD
-        or not old
-        or not new
-        or before.scene != Scene.COMBAT
-        or after.scene != Scene.COMBAT
-        or before.run.id != after.run.id
-        or before.run.floor != after.run.floor
-        or old.turn != new.turn
-        or before.run.relics
-        or old.powers
-        or any(enemy.powers for enemy in old.enemies if enemy.alive)
-        or not version_matches("0.111.x", before.game_version)
-    ):
-        return EffectVerification()
-    card = next((card for card in old.hand if card.ref == action.card_id), None)
-    if not card or card.id not in {"strike", "defend", "bloodletting", "iron_wave", "hemokinesis"}:
-        return EffectVerification()
-    target = target_for(action, old.enemies)
-    index = old.enemies.index(target) if target else None
-    effects = card_resources(card, old, index)
-    if not effects["status_effect_known"] or any(
-        effects[name] for name in ("draw", "rage_per_attack", "tainted_gain", "cruelty_bonus")
-    ):
-        return EffectVerification()
-    resources = spend_and_gain(before.run.hp, old.energy, before.run.max_hp, effects | {"cost": card.cost})
-    if resources is None:
-        return EffectVerification()
-    expected = {"hp": resources[0], "energy": resources[1], "block": old.block + effects["block_gain"]}
-    observed = {"hp": after.run.hp, "energy": new.energy, "block": new.block}
-    if card.type.lower() == "attack":
-        estimate = simple_damage(card, target, target_index=index) if target else None
-        if not estimate:
-            return EffectVerification()
-        current = next((enemy for enemy in new.enemies if enemy.ref == target.ref), None)
-        if current is None:
-            return EffectVerification(reason="target_missing_after_transition")
-        expected["target_hp"] = max(0, target.hp - estimate["hp_damage"])
-        observed["target_hp"] = current.hp
-    return EffectVerification(
-        "confirmed" if expected == observed else "conflict",
-        expected,
-        observed,
-        "supported_immediate_effects",
-    )

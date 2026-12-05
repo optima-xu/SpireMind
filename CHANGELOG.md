@@ -8,36 +8,38 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Added
 
-- A shared decision frame, structured run intent, observed combat feedback and labeled offline `evaluate` cases.
-- Durable application-level action recovery, idempotent transition commits and separate immediate-effect verification.
-- Enforced module dependency checks and an offline installed-wheel smoke test.
-- Current-phase diagnostics and calculator facts bound to legal actions, with validated numeric forecasts.
-- Offline history bootstrap for interrupted traces, persistent holdout isolation and conditional tactical learning with counterexample retirement.
-- Public live-state robustness regressions and three reproducible incremental benchmark reports.
-- Explicit `--no-limits` and TOML `false` settings for disabling run step, time and cumulative-token limits.
-- One-command Windows setup for Python, locked dependencies, configuration templates and the pinned game bridge.
-- Main-menu-only `start`, cooperative `pause`/`resume`, process `status` and a Windows CLI launcher.
-- Automatic literal `.env` and local TOML loading, preserving process environment values.
-- English and Chinese READMEs with Quick Start and a concise technical report, plus a full command reference.
-
-### Changed
-
-- Separate core contracts, decision mechanics/policies, application orchestration, adapters, learning and evaluation; remove unused working-plan buffers and forwarding modules.
-- Default model configuration uses `deepseek-flash` and `deepseek_api_key` on the DeepSeek endpoint, with thinking disabled explicitly.
-- Scope background consolidation to affected evidence and revalidate retrieval against the complete current state.
-- Resume reobserves the game and invalidates pre-pause choices; stopping preserves pending-action recovery.
-- Retain legacy `run` and `step` commands for existing integrations.
+- React web console with live game state, run controls, settings, diagnostics, and replay.
+- CLI commands `ui`, `play`, and `doctor`. Web and headless play share the same session and trace format.
 
 ### Fixed
 
-- Publish in-memory strategy changes only after database commit; avoid repeated updates and run initialization during recovery.
-- Reject known unpayable HP costs at the final execution boundary and isolate target-specific numeric previews.
-- Read progress from the configured trace directory when control files live elsewhere.
-- Reconcile retained receipts after post-action read failures before requesting another decision or sending a mutation.
-- Track observe/execute/verify recovery separately, excluding healthy model latency from bridge deadlines.
-- Recompute supported Body Slam damage after Block setup; include Plating at end turn without counting Pyre energy twice.
-- Distinguish reported token usage from conservative safety estimates, including rejected HTTP requests.
-- Retry transient Windows atomic-file replacement locks and roll back failed evidence imports together with cached partitions.
+- Check the game version through `health()` on every bridge connection and retry transient disconnects
+  during a run. Bridge requests use the configured timeout.
+- Validate the static card catalog against the active game and mod build. Refresh invalid or mismatched
+  data and use live facts when export fails. The catalog feeds prompts, deck analysis, and strategy updates.
+- Detect repeated verified actions by game state so fresh bridge IDs still allow the agent to break cycles.
+- Filter action evaluations to the legal actions shown to the model.
+- Display arithmetic results and run priorities in the console and preserve the run's error status.
+- Include the built web console in source archives and wheels when the frontend has been built.
+- Reconcile the original action and retain its trace after a transient post-action read failure. Finish
+  a paused run once when a manual step reaches the terminal screen.
+- Withhold deterministic combat claims for unsupported versions and unmodeled persistent effects.
+- Share calculator limits across retries and count model usage when a failed response triggers fallback.
+- Redact settings before writing TOML, roll back a failed key update, and apply settings only after saving.
+
+### Changed
+
+- Reuse combat assessments, deck analysis, and scene policies across adjacent steps.
+- Split context handling into route planning, state views, deck analysis, prompt building, and run tracking.
+- Apply `calculator_max_rounds` to the arithmetic tool loop and record the chosen action's computed
+  evaluation directly from the current state.
+
+### Removed
+
+- Forecast echo responses, calculator action lookups, and the associated repair requests.
+- Unused reflection, request-budget, and effect-verification code.
+- Inert settings `model.backoff_seconds`, `model.retry_budget_seconds`, `game.retry_budget_seconds`,
+  `runtime.max_errors`, `runtime.verify_effects`, and `strategy.policy_version`. Older config files still load.
 
 ## [0.2.0] - 2026-10-02
 

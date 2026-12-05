@@ -172,6 +172,8 @@ export interface StrategyUpdateAudit {
   rejected?: Record<string, string>;
 }
 
+export type CalculationEntry = string | { expression?: string; result?: string; error?: string };
+
 export interface DecisionPayload {
   action: Action;
   reason?: string;
@@ -179,7 +181,7 @@ export interface DecisionPayload {
   strategy_name?: string;
   policy_rule?: string | null;
   model_name?: string | null;
-  calculations?: string[];
+  calculations?: CalculationEntry[];
   fallback?: boolean;
   provider_error?: string | null;
   strategy_update?: Record<string, unknown> | null;
@@ -236,6 +238,7 @@ export interface SessionSnapshot {
   recent_steps: StepRecord[];
   stats: SessionStats;
   last_error: string | null;
+  catalog_warning: string | null;
 }
 
 export interface ModelSettings {
@@ -244,8 +247,6 @@ export interface ModelSettings {
   api_key_env: string;
   timeout_seconds: number;
   attempts: number;
-  backoff_seconds: number;
-  retry_budget_seconds: number;
   temperature: number | null;
   max_tokens: number | null;
   max_completion_tokens: number | null;
@@ -263,7 +264,6 @@ export interface GameSettings {
   transition_timeout: number;
   character: string;
   ascension: number;
-  retry_budget_seconds: number;
 }
 
 export interface RuntimeSettings {
@@ -272,18 +272,15 @@ export interface RuntimeSettings {
   context_tokens: number;
   max_context_tokens: number;
   max_steps: number;
-  max_errors: number;
   error_retry_seconds: number;
   max_total_tokens: number | null;
   max_seconds: number | null;
   allow_fallback: boolean;
-  verify_effects: boolean;
 }
 
 export interface StrategySettings {
   combat_guards: boolean;
   boss_potion_damage_fraction: number;
-  policy_version: string;
 }
 
 export interface ServerSettings {
@@ -306,8 +303,6 @@ export interface ProviderPreset {
   api_key_env: string;
   json_mode: boolean;
   calculator_mode: "off" | "auto" | "required";
-  temperature: number | null;
-  max_tokens: number | null;
   extra_body?: Record<string, unknown>;
 }
 
@@ -393,10 +388,11 @@ export type WsEvent =
   | {
       type: "state_updated";
       data: {
-        state: GameState | null;
+        state: GameState;
         state_view: Record<string, unknown> | null;
         combat_assessment: Record<string, unknown> | null;
         run_context: Record<string, unknown> | null;
+        catalog_warning: string | null;
       };
     }
   | {
@@ -415,14 +411,17 @@ export type WsEvent =
   | {
       type: "run_finished";
       data: {
-        attempt_id: string | null;
-        outcome?: string;
-        summary?: Record<string, unknown>;
+        attempt_id: string;
+        summary: Record<string, unknown>;
       };
     }
   | {
       type: "error";
-      data: { message?: string; error?: string };
+      data: { message: string; stage: string };
+    }
+  | {
+      type: "warning";
+      data: { message: string; stage: string };
     }
   | {
       type: "pong";

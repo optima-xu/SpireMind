@@ -7,12 +7,20 @@ from pathlib import Path
 import httpx
 import pytest
 
-from spiremind.agent.context import state_view
 from spiremind.agent.policies import CombatStrategy
+from spiremind.agent.views import state_view
 from spiremind.bridge.client import PROTOCOL, MCPEnvironment
 from spiremind.bridge.normalize import normalize
 from spiremind.config import GameConfig
 from spiremind.domain.decision import EnvironmentError, StaleDecision, TransitionPending
+
+
+async def test_bridge_uses_the_configured_request_timeout():
+    env = MCPEnvironment(GameConfig(timeout_seconds=2.5))
+    try:
+        assert env.client.timeout == httpx.Timeout(2.5)
+    finally:
+        await env.close()
 
 
 def test_public_normalization(raw_decision):
@@ -291,6 +299,13 @@ async def test_combat_exhaust_picker_has_explicit_semantics_and_safe_rule(raw_de
     assert choice.action.id == "combat_selection:select_deck_card:0"
     assert choice.policy_rule == "exhaust_unplayable_card"
 
+    option = state.choices[0]
+    playable_status = option.card.model_copy(update={"id": "slimed", "cost": 1, "keywords": ()})
+    modified = state.model_copy(
+        update={"choices": (option.model_copy(update={"card": playable_status}), state.choices[1])}
+    )
+    assert (await CombatStrategy().decide(modified, None)).policy_rule is None
+
 
 async def test_timeout_reconciles_without_resend(raw_decision, tmp_path):
     calls = []
@@ -394,7 +409,7 @@ async def test_prepared_journal_recovers_when_old_decision_is_still_current(raw_
 async def test_pending_journal_retries_transient_replace_lock(raw_decision, tmp_path, monkeypatch):
     journal = tmp_path / "pending.json"
     env = MCPEnvironment(GameConfig(), journal)
-    env._save_pending(normalize(raw_decision, 1, "v0.111.0").legal_actions[0])
+    await env._save_pending(normalize(raw_decision, 1, "v0.111.0").legal_actions[0])
     original_replace = Path.replace
     attempts = 0
 
@@ -407,8 +422,7 @@ async def test_pending_journal_retries_transient_replace_lock(raw_decision, tmp_
         return original_replace(source, target)
 
     monkeypatch.setattr(Path, "replace", locked_replace)
-    monkeypatch.setattr("spiremind.bridge.client.time.sleep", lambda _: None)
-    env._mark_dispatched()
+    await env._mark_dispatched()
 
     assert attempts == 3
     assert json.loads(journal.read_text())["phase"] == "dispatched"
@@ -469,7 +483,8 @@ async def test_corrupt_pending_journal_is_quarantined(raw_decision, tmp_path):
     await env.close()
 
 
-async def test_act_next_decision_is_reused_without_observe_round_trip(raw_decision, tmp_path):
+@pytest.mark.parametrize("stale_next", [False, True])
+async def test_act_uses_only_a_new_next_decision(raw_decision, tmp_path, stale_next):
     next_state = copy.deepcopy(raw_decision)
     next_state["decision_id"] = "run:f1:t1:next"
     calls = []
@@ -479,9 +494,16 @@ async def test_act_next_decision_is_reused_without_observe_round_trip(raw_decisi
         if req.url.path.endswith("/act"):
             return httpx.Response(
                 200,
-                json={"data": {"status": "completed", "next_decision": next_state}},
+                json={
+                    "data": {
+                        "status": "completed",
+                        "next_decision": raw_decision if stale_next else next_state,
+                    }
+                },
             )
-        return httpx.Response(200, json={"available": True, "decision": raw_decision})
+        return httpx.Response(
+            200, json={"available": True, "decision": raw_decision if len(calls) == 1 else next_state}
+        )
 
     env = MCPEnvironment(
         GameConfig(),
@@ -491,8 +513,12 @@ async def test_act_next_decision_is_reused_without_observe_round_trip(raw_decisi
     before = await env.observe()
     receipt = await env.execute(before.legal_actions[0])
     after = await env.observe()
-    assert receipt.next_decision_id == after.decision_id == next_state["decision_id"]
-    assert calls == ["/v2/decision/current", "/v2/decision/act"]
+    assert after.decision_id == next_state["decision_id"]
+    assert receipt.next_decision_id == (None if stale_next else after.decision_id)
+    expected = ["/v2/decision/current", "/v2/decision/act"]
+    if stale_next:
+        expected.append("/v2/decision/current")
+    assert calls == expected
     assert not env.journal.exists()
     await env.close()
 
@@ -521,8 +547,10 @@ async def test_wait_respects_transition_timeout(raw_decision, tmp_path):
     [
         {"protocol_version": "old"},
         {"state_version": 15},
+        {"state_version": "16"},
         {"decision_version": 6},
         {"capabilities": {}},
+        {"capabilities": ["decision_v2"]},
         {"compatibility": {"status": "incompatible"}},
     ],
 )

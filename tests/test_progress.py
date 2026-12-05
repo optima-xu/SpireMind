@@ -97,3 +97,62 @@ def test_captured_game_multiselect_does_not_toggle_first_card_forever():
     guard.confirmed(empty, first, one)
     assert first.id not in {a.id for a in guard.policy_state(one).legal_actions}
     assert len(guard.policy_state(one).legal_actions) == 7
+
+
+def test_cycle_is_detected_even_though_every_observation_gets_a_fresh_decision_id():
+    guard = ProgressGuard()
+    for observation in range(3):
+        before = selection(0, f"public:{observation}")
+        after = selection(0, f"public:{observation + 100}")
+        for action in before.legal_actions:
+            guard.confirmed(before, action, after)
+    with pytest.raises(NoProgress):
+        guard.policy_state(selection(0, "public:999"))
+    # A genuinely different situation is unaffected.
+    assert guard.policy_state(selection(1, "public:1000")).legal_actions
+
+
+def test_reopening_the_shop_inventory_is_filtered_but_leaving_remains_legal():
+    def shop(revision: int) -> GameState:
+        decision_id = f"shop:{revision}"
+        actions = (
+            (("open_inventory", ActionKind.OPEN_SHOP), ("proceed", ActionKind.PROCEED))
+            if revision % 2 == 0
+            else (("close_inventory", ActionKind.CLOSE_SHOP),)
+        )
+        return GameState(
+            scene=Scene.SHOP,
+            run=RunState(id="shop-run", floor=5, gold=100),
+            decision_id=decision_id,
+            revision=revision,
+            game_version="v0.111.0",
+            legal_actions=tuple(
+                Action(id=f"shop:{name}", decision_id=decision_id, kind=kind) for name, kind in actions
+            ),
+        )
+
+    guard = ProgressGuard()
+    for revision in range(6):
+        before = shop(revision)
+        guard.confirmed(before, guard.policy_state(before).legal_actions[0], shop(revision + 1))
+
+    assert [action.id for action in guard.policy_state(shop(6)).legal_actions] == ["shop:proceed"]
+
+
+def test_combat_progress_keeps_previously_repeated_actions_available(states):
+    state = next(state for state in states if state.scene == Scene.COMBAT)
+    assert state.combat is not None
+    action = state.legal_actions[0]
+    guard = ProgressGuard()
+    for _ in range(3):
+        guard.confirmed(state, action, state)
+    assert action not in guard.policy_state(state).legal_actions
+
+    updates = (
+        {"combat": state.combat.model_copy(update={"turn": state.combat.turn + 1})},
+        {"combat": state.combat.model_copy(update={"energy": state.combat.energy - 1})},
+        {"run": state.run.model_copy(update={"hp": state.run.hp - 1})},
+        {"run": state.run.model_copy(update={"gold": state.run.gold + 10})},
+    )
+    for update in updates:
+        assert action in guard.policy_state(state.model_copy(update=update)).legal_actions

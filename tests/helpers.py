@@ -33,9 +33,6 @@ class MockEnvironment:
     async def observe(self) -> GameState:
         return self.states[self.index]
 
-    async def legal_actions(self) -> list[Action]:
-        return list((await self.observe()).legal_actions)
-
     async def execute(self, action: Action) -> ActionResult:
         state = await self.observe()
         ActionValidator().validate(state, action)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -106,10 +107,10 @@ async def start_session(request: Request, body: StartRunRequest | None = None) -
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    except (EnvironmentError, httpx.TransportError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
 @router.post("/session/attach")
@@ -120,10 +121,10 @@ async def attach_session(request: Request, body: AttachRunRequest | None = None)
         return await ctx.session.attach_run(policy=payload.policy)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    except (EnvironmentError, httpx.TransportError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    except EnvironmentError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
 @router.post("/session/pause")
@@ -143,12 +144,12 @@ async def step_session(request: Request, body: StepRequest | None = None) -> dic
     try:
         result = await ctx.session.step_once(payload.policy)
         return {"result": result, "snapshot": ctx.session.snapshot()}
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    except EnvironmentError as exc:
+    except (EnvironmentError, httpx.TransportError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
 @router.post("/session/stop")
@@ -162,7 +163,7 @@ async def observe_bridge(request: Request) -> dict[str, Any]:
     try:
         await ctx.session.observe_once()
         return ctx.session.snapshot()
-    except EnvironmentError as exc:
+    except (EnvironmentError, httpx.TransportError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
@@ -184,10 +185,12 @@ async def put_settings(request: Request, body: UpdateSettingsRequest) -> dict[st
     try:
         updated = Config.model_validate(merged)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from None
+        raise HTTPException(
+            status_code=422, detail=exc.errors(include_context=False, include_input=False, include_url=False)
+        ) from None
 
     try:
-        ctx.session.update_config(updated)
+        ctx.session.check_config_change()
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
@@ -195,7 +198,10 @@ async def put_settings(request: Request, body: UpdateSettingsRequest) -> dict[st
         save_settings(updated, ctx.config_path, ctx.env_path, body.new_api_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    except OSError:
+        raise HTTPException(status_code=500, detail="Could not save local settings") from None
 
+    ctx.session.update_config(updated)
     ctx.config = updated
     return _settings_payload(ctx)
 
@@ -204,7 +210,12 @@ async def put_settings(request: Request, body: UpdateSettingsRequest) -> dict[st
 async def doctor_bridge(request: Request, body: BridgeProbeRequest | None = None) -> dict[str, Any]:
     ctx = _ctx(request)
     url = (body.base_url if body and body.base_url else None) or ctx.config.game.base_url
-    return await probe_bridge(url, timeout_seconds=ctx.config.game.timeout_seconds)
+    try:
+        return await probe_bridge(url, timeout_seconds=ctx.config.game.timeout_seconds)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422, detail=exc.errors(include_context=False, include_input=False, include_url=False)
+        ) from None
 
 
 @router.post("/doctor/llm")
@@ -216,7 +227,9 @@ async def doctor_llm(request: Request, body: LlmProbeRequest | None = None) -> d
     try:
         probe_cfg = ctx.config.model.__class__.model_validate(model_data)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from None
+        raise HTTPException(
+            status_code=422, detail=exc.errors(include_context=False, include_input=False, include_url=False)
+        ) from None
     return await probe_llm(probe_cfg, api_key_override=body.new_api_key if body else None)
 
 

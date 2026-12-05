@@ -6,51 +6,26 @@
 [![Python](https://img.shields.io/badge/python-3.11--3.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/code-MIT-green.svg)](LICENSE)
 
-**A clean, inspectable, open-source AI agent for Slay the Spire 2 — complete with a local Web Console.**
+Let an AI play *Slay the Spire 2* on your machine — with every move, damage calculation, and reason shown live.
 
-SpireMind combines **deterministic combat rules & bounded state search**, **LLM strategic reasoning**, and a **real-time React Web Console**. You can start or attach to a run in one click, inspect hand risks, enemy intents, calculations, and AI reasoning live, or step back through any recorded run frame by frame.
+Watch it climb from floor 1 on its own, hand it a run you already started, step one action at a time, or pause whenever you want to take the wheel back.
 
----
+## What You Get
 
-## Highlights
-
-- **Real-Time Web Console (FastAPI + WebSocket + React)**
-  - **Cockpit**: Live HP/Gold/Potions/Relics/Deck inspector, combat hand highlights (`unplayable` and deterministic `self_lethal` risk warnings), enemy intents, AI reasoning, arithmetic calculations, `RunContext`, and collapsible `combat_assessment`; one-click **Start Run**, **Attach**, **Step Once**, **Pause / Resume**, **Stop**, and **Observe**.
-  - **Replay**: Browse recorded attempts in `runs/` (supporting both unified `steps.jsonl` and legacy `states.jsonl + decisions.jsonl`) with range scrubber, `← / →` hotkeys, and scene filter chips.
-  - **Settings & Doctor**: One-click presets (`DeepSeek`, `OpenAI`, `Ollama`), masked API key management saved locally to `config.local.toml` / `.env`, and live **Bridge Probe** + **LLM API Probe**.
-- **Deterministic Guards + LLM Strategist**
-  - Bounded survival/lethal search handles provable combat sequences (lethal lines, survival lines, self-lethal filtering, forced ordering) deterministically.
-  - The model selects strictly from legal `action_id` candidates offered by the bridge, backed by transition verification and crash-safe action journaling.
-- **Clean 8-Module Acyclic Backend Architecture**
-  - Strictly layered package DAG (`config -> domain -> {bridge, llm, knowledge} -> agent -> storage -> server -> cli`) enforced by architecture tests.
+- **Does the math before making a move**: Lethal lines, required block, and fatal HP-cost plays are checked deterministically first; longer-term tradeoffs — card rewards, map routes, shops, and events — go to an LLM. It won't miss lethal on board or kill itself with a blood-cost card.
+- **Watch live or jump in anytime**: The local browser console shows hand risk warnings, enemy intents, step-by-step reasoning, and arithmetic as the run happens. Start a fresh run, attach to an active one, step once, or pause and play yourself.
+- **Full run replay**: Every run is recorded automatically. Scrub through any floor or turn afterward to inspect the exact board state and why each pick or play was made.
+- **Works with your preferred model — or none**: Built-in presets for DeepSeek, OpenAI, and local Ollama. You can also run in rules-only mode without an API key.
 
 ---
 
-## Architecture Overview
+## Getting Started
 
-```mermaid
-flowchart LR
-    Game["Slay the Spire 2<br/>STS2AIMCP Mod (:8080)"] <-->|HTTP /v2| Bridge["bridge/<br/>Normalization & Verify"]
-    Bridge <--> Session["agent/session.py<br/>AgentSession State Machine"]
-    Knowledge["knowledge/<br/>Bestiary + Strategy Packages"] --> AgentCore["agent/<br/>Mechanics / Context / Policies"]
-    AgentCore <--> LLM["llm/<br/>OpenAI-Compatible + Calculator"]
-    AgentCore <--> Session
-    Session --> Trace["storage/<br/>TraceWriter & TraceReader"]
-    Session <-->|REST + WS :8765| Server["server/<br/>FastAPI + Built SPA"]
-    Server <--> Web["web/<br/>React + Tailwind Web Console"]
-```
+> Live play targets **Windows + Steam *Slay the Spire 2* v0.111.0 (standard single-player)**. Install [Git](https://git-scm.com/) beforehand, plus [Node.js](https://nodejs.org/) and `pnpm` if you want the browser console.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module boundaries and execution details.
+### 1. One-Command Setup
 
----
-
-## Quick Start (Windows Live Play)
-
-> Live bridge targets **Windows + Slay the Spire 2 v0.111.0 (standard single-player)**. Backend and Web Console development/tests run on Windows and Linux.
-
-### 1. Install Dependencies & Build Web UI
-
-**Close the game first**, then run in PowerShell:
+**Close *Slay the Spire 2* first**, then run in PowerShell:
 
 ```powershell
 git clone https://github.com/optima-xu/SpireMind.git
@@ -58,63 +33,35 @@ Set-Location SpireMind
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
 ```
 
-Setup automatically:
-1. Installs `uv` if missing and syncs locked Python dependencies into `.venv`;
-2. Copies `.env.example` -> `.env` and `config.example.toml` -> `config.local.toml` without overwriting existing files;
-3. Runs `pnpm --dir web install` and `pnpm --dir web run build` when `pnpm` is available;
-4. Installs the pinned `STS2AIMCP` bridge mod unless `-Offline` is passed.
+This sets up the local runtime, builds the browser console, and installs the pinned `STS2AIMCP` bridge mod into your Steam game folder. If Steam is in a custom location, pass `-GameRoot "D:\SteamLibrary\steamapps\common\Slay the Spire 2"`.
 
-### 2. Launch the Web Console
+### 2. Launch & Play
 
-Start **Slay the Spire 2** via Steam with **STS2AIMCP** enabled, then run:
+1. Start *Slay the Spire 2* from Steam with **STS2AIMCP** enabled.
+2. Run:
+   ```powershell
+   .\spiremind.cmd
+   ```
 
-```powershell
-.\spiremind.cmd
-```
-
-This starts the server on `http://127.0.0.1:8765` and opens your browser:
-1. Open **Settings & Doctor**, choose a preset or enter your API key, and click **Save Settings**;
-2. Click **Test Game Bridge** and **Test LLM API**;
+Your browser will open `http://127.0.0.1:8765`:
+1. Open **Settings & Doctor**, pick a model preset, enter your API key, and click **Save Settings**;
+2. Click **Test Game Bridge** and **Test LLM API** to confirm both are green;
 3. Switch to **Cockpit** and click **Start New Run** or **Attach Run**.
 
 ---
 
-## CLI Reference
-
-`spiremind` exposes three commands (`ui` is the default when invoked without a subcommand):
+## CLI Commands (Optional)
 
 | Command | Purpose | Example |
 | --- | --- | --- |
-| `spiremind ui` (default) | Launch FastAPI + Web Console | `.\spiremind.cmd ui --port 8765 --no-browser` |
-| `spiremind play` | Run the agent headlessly in the terminal | `.\spiremind.cmd play --character ironclad --ascension 0 --policy model` |
-| `spiremind doctor` | Check config, game bridge, and optional LLM probe | `.\spiremind.cmd doctor --check-llm` |
+| `spiremind ui` (default) | Launch the local browser console | `.\spiremind.cmd ui --port 8765 --no-browser` |
+| `spiremind play` | Play a full run in the terminal | `.\spiremind.cmd play --character ironclad --ascension 0 --policy model` |
+| `spiremind doctor` | Check config, game bridge, and model connectivity | `.\spiremind.cmd doctor --check-llm` |
 
-To run purely with deterministic rules (zero LLM calls):
+To try a run with zero model calls:
 
 ```powershell
 .\spiremind.cmd play --attach --policy rules
 ```
 
----
-
-## Repository Structure
-
-```text
-SpireMind/
-├── src/spiremind/
-│   ├── config.py              # TOML / .env settings, presets & redacted save
-│   ├── domain/                # Immutable GameState, Action, and safety guards
-│   ├── knowledge/             # v0.111.0 enemies & 15 character strategy packages
-│   ├── bridge/                # STS2AIMCP HTTP client, normalization & probes
-│   ├── llm/                   # OpenAI-compatible client & arithmetic tool loop
-│   ├── storage/               # Unified JSONL TraceWriter / TraceReader (V2 + V1)
-│   ├── agent/                 # Combat search, DeckAnalyzer, RunTracker, policies & session
-│   ├── server/                # FastAPI REST, WebSocket & SPA hosting
-│   └── cli.py                 # ui / play / doctor entrypoint
-├── web/                       # React + TypeScript + Vite + Tailwind Web Console
-├── tests/                     # Offline pytest suite & DAG architecture checks
-├── docs/                      # Architecture & deployment guides
-└── scripts/                   # setup.ps1 and prepare-bridge.ps1
-```
-
-For manual installation and troubleshooting, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+For manual setup, configuration details, and troubleshooting, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). For internal design notes, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

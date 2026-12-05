@@ -1,5 +1,6 @@
-from spiremind.agent.context import RunTracker, last_known_shop_before_boss, route_options
 from spiremind.agent.policies import MapStrategy, RunStrategy, conservative_choice
+from spiremind.agent.route import last_known_shop_before_boss, route_options
+from spiremind.agent.tracker import RunTracker
 from spiremind.domain.decision import MemoryContext
 from spiremind.domain.state import Action, ActionKind, Choice, GameState, MapNode, MapState, RunState, Scene
 
@@ -52,10 +53,29 @@ def test_visible_route_summary_exposes_shared_future_access():
 
 
 async def test_low_hp_map_avoids_elite_when_downstream_route_is_identical():
-    memory = MemoryContext("snapshot", {"elite_readiness": 0.306}, {}, ())
+    memory = MemoryContext(run={"elite_readiness": 0.306}, working={})
     decision = await MapStrategy(None, None, conservative_choice).decide(_map_state(), memory)
     assert decision.action.node_id == "13,3"
     assert decision.policy_rule == "low_hp_shared_route_avoid_elite"
+
+
+async def test_shared_best_path_does_not_hide_an_elite_branch_with_an_extra_option():
+    state = _map_state()
+    assert state.map is not None
+    nodes = tuple(
+        node.model_copy(update={"children": (*node.children, "14,1")}) if node.id == "13,2" else node
+        for node in state.map.nodes
+    ) + (
+        MapNode(id="14,1", type="Elite", children=("15,1",)),
+        MapNode(id="15,1", type="RestSite", children=("16,3",)),
+    )
+    state = state.model_copy(update={"map": state.map.model_copy(update={"nodes": nodes})})
+    elite, safer = route_options(state)["options"]
+    assert elite["fewest_elites_path"][1:] == safer["fewest_elites_path"][1:]
+
+    memory = MemoryContext(run={"elite_readiness": 0.306}, working={})
+    decision = await MapStrategy().decide(state, memory)
+    assert decision.policy_rule is None
 
 
 async def test_last_shop_horizon_survives_scene_transition_and_opens_inventory():
@@ -99,9 +119,14 @@ async def test_last_shop_horizon_survives_scene_transition_and_opens_inventory()
             )
         }
     )
-    follow_up = await RunStrategy(None, None, conservative_choice).decide(inventory, context)
+    inventory_context = await tracker.context_for(inventory, "run")
+    follow_up = await RunStrategy(None, None, conservative_choice).decide(inventory, inventory_context)
     assert follow_up.action.kind == ActionKind.CLOSE_SHOP
     assert follow_up.policy_rule is None
+    tracker.update(inventory, follow_up.action, shop)
+    after_close = await RunStrategy().decide(shop, await tracker.context_for(shop, "run"))
+    assert after_close.action.kind == ActionKind.PROCEED
+    assert after_close.policy_rule is None
 
     next_act = shop.model_copy(update={"run": shop.run.model_copy(update={"act": 2, "floor": 1})})
     assert (await tracker.context_for(next_act, "run")).run["route_horizon"] == {}

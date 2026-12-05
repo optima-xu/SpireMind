@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -21,11 +20,12 @@ async def stream_session_events(websocket: WebSocket, session: AgentSession) -> 
             while True:
                 msg = await websocket.receive_text()
                 if msg == "ping":
-                    await websocket.send_json({"type": "pong", "data": {"status": session.status}})
+                    await queue.put({"type": "pong", "data": {"status": session.status}})
                 elif msg == "snapshot":
-                    await websocket.send_json({"type": "session_snapshot", "data": session.snapshot()})
+                    await queue.put({"type": "session_snapshot", "data": session.snapshot()})
 
         reader_task = asyncio.create_task(_reader())
+        get_task: asyncio.Task | None = None
         try:
             while True:
                 get_task = asyncio.create_task(queue.get())
@@ -34,20 +34,15 @@ async def stream_session_events(websocket: WebSocket, session: AgentSession) -> 
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if reader_task in done:
-                    get_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await get_task
-                    exc = reader_task.exception()
-                    if exc is not None:
-                        raise exc
+                    reader_task.result()
                     break
                 event = get_task.result()
                 await websocket.send_json(event)
         finally:
-            if not reader_task.done():
-                reader_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect):
-                    await reader_task
+            tasks = [reader_task] if get_task is None else [reader_task, get_task]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
     except WebSocketDisconnect:
         pass
     finally:

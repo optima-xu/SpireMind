@@ -8,6 +8,7 @@ import math
 import random
 import re
 import time
+from collections import deque
 from collections.abc import Mapping
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -15,21 +16,30 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from spiremind.config import ModelConfig, read_api_key
+from spiremind.config import DEFAULT_MAX_TOKENS, ModelConfig, read_api_key, safe_extra_body
 from spiremind.domain.decision import (
     AgentContext,
     ModelChoice,
     ModelResponse,
     ProviderError,
-    RequestBudget,
     estimate_tokens,
 )
 from spiremind.llm.calculator import TOOL, execute_calculator
 
-# --- from adapters/model/openai.py ---
-
-MAX_TOOL_ROUNDS = 4
 MAX_TOOL_CALLS_PER_ROUND = 8
+MAX_REQUEST_RECORDS = 100
+_RESERVED_FIELDS = {
+    "model",
+    "messages",
+    "stream",
+    "temperature",
+    "reasoning_effort",
+    "response_format",
+    "tools",
+    "tool_choice",
+    "max_tokens",
+    "max_completion_tokens",
+}
 
 
 class RejectedHTTP(ProviderError):
@@ -67,16 +77,14 @@ class OpenAIProvider:
         self,
         config: ModelConfig,
         client: httpx.AsyncClient | None = None,
-        budget: RequestBudget | None = None,
         *,
         api_key_override: str | None = None,
     ):
         self.config = config
         self._key = read_api_key(config.api_key_env, api_key_override)
         self.client = client or httpx.AsyncClient(timeout=config.timeout_seconds)
-        self.budget = budget
-        self.request_records = []
-        self.request_sink = None
+        # Bounded diagnostics: one record per HTTP request, newest last.
+        self.request_records: deque[dict[str, Any]] = deque(maxlen=MAX_REQUEST_RECORDS)
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
@@ -85,17 +93,19 @@ class OpenAIProvider:
         self.reasoning_responses = 0
         self.incomplete_responses = 0
         self.invalid_responses = 0
-        self.transport_errors = 0
-        self.retryable_http_responses = 0
-        self.reported_input_tokens = self.reported_output_tokens = 0
         self._usage_estimated = False
         self._metered_this_request = False
 
     def _body(self, messages: list[dict], first_round: bool) -> dict:
-        body = {"model": self.config.model, "messages": messages, "stream": False}
+        body = {
+            key: value
+            for key, value in safe_extra_body(self.config.extra_body).items()
+            if key not in _RESERVED_FIELDS
+        }
+        body.update(model=self.config.model, messages=messages, stream=False)
         if self.config.max_completion_tokens is not None:
             body["max_completion_tokens"] = self.config.max_completion_tokens
-        else:
+        elif self.config.max_tokens is not None:
             body["max_tokens"] = self.config.max_tokens
         if self.config.temperature is not None:
             body["temperature"] = self.config.temperature
@@ -108,8 +118,11 @@ class OpenAIProvider:
             body["tool_choice"] = (
                 "required" if first_round and self.config.calculator_mode == "required" else "auto"
             )
-        body.update(self.config.extra_body)
         return body
+
+    @staticmethod
+    def _output_limit(body: dict) -> int:
+        return body.get("max_completion_tokens", body.get("max_tokens", DEFAULT_MAX_TOKENS))
 
     async def _completion_unmetered(
         self, body: dict, estimated_tokens: int
@@ -117,7 +130,7 @@ class OpenAIProvider:
         self.calls += 1
         response = await self.client.post(
             self.config.base_url.rstrip("/") + "/chat/completions",
-            headers={"Authorization": f"Bearer {self._key}"},
+            headers={"Authorization": f"Bearer {self._key}"} if self._key else {},
             json=body,
         )
         if response.status_code in {401, 403, 404}:
@@ -125,7 +138,6 @@ class OpenAIProvider:
         if not response.is_success:
             code = response.status_code
             if code in {408, 429, 500, 502, 503, 504}:
-                self.retryable_http_responses += 1
                 raise RetryableHTTP(
                     f"http_{code}", retry_after_seconds(response.headers.get("Retry-After")), code
                 )
@@ -138,17 +150,11 @@ class OpenAIProvider:
             usage = {}
         prompt_tokens = usage.get("prompt_tokens")
         completion_tokens = usage.get("completion_tokens")
-        if type(prompt_tokens) is int and prompt_tokens >= 0:
-            self.reported_input_tokens += prompt_tokens
-        else:
+        if not (type(prompt_tokens) is int and prompt_tokens >= 0):
             prompt_tokens = max(1, estimated_tokens)
             self._usage_estimated = True
-        if type(completion_tokens) is int and completion_tokens >= 0:
-            self.reported_output_tokens += completion_tokens
-        else:
-            completion_tokens = body.get(
-                "max_completion_tokens", body.get("max_tokens", self.config.max_tokens)
-            )
+        if not (type(completion_tokens) is int and completion_tokens >= 0):
+            completion_tokens = self._output_limit(body)
             self._usage_estimated = True
         self.input_tokens += prompt_tokens
         self.output_tokens += completion_tokens
@@ -178,12 +184,8 @@ class OpenAIProvider:
 
     async def _completion(self, body, estimated_tokens):
         prompt_estimate = (max(estimated_tokens, estimate_tokens(body)) * 3 + 1) // 2 + 256
-        output_limit = body.get("max_completion_tokens", body.get("max_tokens", self.config.max_tokens))
-        reserved = self.budget.reserve(prompt_estimate + output_limit) if self.budget else 0
-        if self.request_sink:
-            self.request_sink()
+        output_limit = self._output_limit(body)
         before = self.input_tokens + self.output_tokens
-        reported_before = self.reported_input_tokens + self.reported_output_tokens
         self._usage_estimated = self._metered_this_request = False
         started = time.perf_counter()
         status = "ok"
@@ -203,60 +205,19 @@ class OpenAIProvider:
                 self._usage_estimated = True
             raise
         finally:
-            used = self.input_tokens + self.output_tokens - before
-            if self.budget:
-                self.budget.settle(reserved, used)
             self.request_records.append(
                 dict(
                     request=self.calls,
                     status=status,
-                    tokens=used,
-                    reported_tokens=self.reported_input_tokens
-                    + self.reported_output_tokens
-                    - reported_before,
+                    tokens=self.input_tokens + self.output_tokens - before,
                     usage_estimated=self._usage_estimated,
                     http_status=http_status,
-                    estimated_reservation=prompt_estimate + output_limit,
                     latency_ms=(time.perf_counter() - started) * 1000,
                 )
             )
-            if self.request_sink:
-                self.request_sink()
-
-    async def reflect(self, evidence):
-        body = dict(
-            model=self.config.model,
-            stream=False,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Return JSON with lessons (at most one item). "
-                    "If there is no nonzero observation, return an empty list. "
-                    "Prefer block_delta. Copy conditions exactly. Propose effect observations only. "
-                    "Every lesson requires owner, game_version, character, scene, conditions (exactly "
-                    "as evidence), metric, value, evidence_ids, instruction. Metric is hp_delta, "
-                    "block_delta, deck_delta or gold_delta. Never infer optimality or unseen mechanics.",
-                },
-                {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)},
-            ],
-            max_tokens=min(1200, self.config.max_tokens),
-            response_format={"type": "json_object"},
-        )
-        if self.config.max_completion_tokens:
-            body.pop("max_tokens")
-            body["max_completion_tokens"] = min(6000, self.config.max_completion_tokens)
-        body.update(self.config.extra_body)
-        _, message, *_ = await self._completion(body, estimate_tokens(evidence))
-        value = json.loads(message["content"])
-        lessons = (
-            value if isinstance(value, list) else value.get("lessons") if isinstance(value, dict) else None
-        )
-        if not isinstance(lessons, list) or len(lessons) > 1:
-            raise ValueError("invalid_reflection")
-        return lessons
 
     @staticmethod
-    def _tool_messages(message: Mapping, evaluations=()) -> tuple[dict, list[dict], list[dict[str, str]]]:
+    def _tool_messages(message: Mapping) -> tuple[dict, list[dict], list[dict[str, str]]]:
         calls = message.get("tool_calls")
         if not isinstance(calls, list) or not 1 <= len(calls) <= MAX_TOOL_CALLS_PER_ROUND:
             raise ValueError("invalid_tool_calls")
@@ -277,7 +238,7 @@ class OpenAIProvider:
             arguments = function.get("arguments")
             if not isinstance(arguments, str) or len(arguments) > 2048:
                 raise ValueError("invalid_tool_arguments")
-            computation = execute_calculator(arguments, evaluations)
+            computation = execute_calculator(arguments)
             echoed.append(
                 {
                     "id": call_id,
@@ -325,23 +286,24 @@ class OpenAIProvider:
         calculations: list[dict[str, str]] = []
         repaired = False
         repair_pending = False
+        tool_rounds = 0
+        provider_error: ProviderError | None = None
         for attempt in range(self.config.attempts):
             delay = None
             if repair_pending:
                 messages.append(
                     {
                         "role": "user",
-                        "content": "Repair the final JSON once using the existing calculator results. "
-                        "Match the chosen action's forecast exactly to action_evaluations. Choose one legal "
-                        "action_id from: "
+                        "content": "Your last reply was not a valid decision. Reply with only the final JSON "
+                        "object, choosing one legal action_id from: "
                         + json.dumps(sorted(legal_ids))
                         + ". Do not repeat completed arithmetic.",
                     }
                 )
                 repair_pending = False
             try:
-                for round_index in range(MAX_TOOL_ROUNDS + 1):
-                    body = self._body(messages, not calculations)
+                while True:
+                    body = self._body(messages, tool_rounds == 0)
                     (
                         item,
                         message,
@@ -352,14 +314,16 @@ class OpenAIProvider:
                     ) = await self._completion(body, context.estimated_tokens)
                     reasoning_present |= reasoning
                     if message.get("tool_calls") is not None:
-                        if self.config.calculator_mode == "off" or round_index == MAX_TOOL_ROUNDS:
+                        if (
+                            self.config.calculator_mode == "off"
+                            or tool_rounds >= self.config.calculator_max_rounds
+                        ):
                             raise ValueError("unexpected_or_excess_tool_calls")
-                        assistant, tool_messages, trace = self._tool_messages(
-                            message, context.action_evaluations
-                        )
+                        assistant, tool_messages, trace = self._tool_messages(message)
                         messages.extend([assistant, *tool_messages])
                         calculations.extend(trace)
                         self.calculator_calls += len(tool_messages)
+                        tool_rounds += 1
                         continue
                     if item.get("finish_reason") == "tool_calls":
                         raise ValueError("missing_tool_calls")
@@ -373,12 +337,6 @@ class OpenAIProvider:
                     choice = self._parse_choice(content)
                     if choice.action_id not in legal_ids:
                         raise ValueError("invalid_action_id")
-                    evaluation = next(
-                        (row for row in context.action_evaluations if row["action_id"] == choice.action_id),
-                        None,
-                    )
-                    if evaluation is not None and choice.forecast != evaluation["forecast"]:
-                        raise ValueError("forecast_disagrees_with_current_facts")
                     return ModelResponse(
                         choice,
                         model,
@@ -387,11 +345,10 @@ class OpenAIProvider:
                         reasoning_present,
                         tuple(calculations),
                     )
-                raise ValueError("tool_round_limit")
-            except ProviderError:
-                raise
+            except ProviderError as exc:
+                provider_error = exc
+                break
             except httpx.TransportError:
-                self.transport_errors += 1
                 error = "transport_error"  # Never log headers, raw responses, credentials, or exception text.
             except RetryableHTTP as failure:
                 error = str(failure)
@@ -409,7 +366,11 @@ class OpenAIProvider:
                 await asyncio.sleep(
                     delay if delay is not None else min(2**attempt, 4) + random.uniform(0, 0.25)
                 )
-        raise ProviderError(f"Provider exhausted {self.config.attempts} attempts: {error}")
+        if provider_error is None:
+            provider_error = ProviderError(f"Provider exhausted {self.config.attempts} attempts: {error}")
+        provider_error.input_tokens = self.input_tokens - initial_input
+        provider_error.output_tokens = self.output_tokens - initial_output
+        raise provider_error
 
     async def close(self):
         await self.client.aclose()
@@ -417,24 +378,12 @@ class OpenAIProvider:
 
 async def probe_llm(config: ModelConfig, api_key_override: str | None = None) -> dict[str, Any]:
     """Verify LLM API connectivity, auth, and model responsiveness with minimal token usage."""
-    from time import perf_counter
-
-    started = perf_counter()
-    key = read_api_key(config.api_key_env, api_key_override)
-    if not key:
-        return {
-            "ok": False,
-            "configured_model": config.model,
-            "base_url": config.base_url,
-            "latency_ms": 0,
-            "error": f"Missing API key environment variable: {config.api_key_env}",
-        }
-    updates: dict[str, Any] = {"attempts": 1, "calculator_mode": "off"}
-    if config.max_completion_tokens is None:
-        updates["max_tokens"] = 128
+    started = time.perf_counter()
+    limit_field = "max_tokens" if config.max_completion_tokens is None else "max_completion_tokens"
+    updates = {"attempts": 1, "calculator_mode": "off", limit_field: 128}
     provider = OpenAIProvider(
         config.model_copy(update=updates),
-        api_key_override=key,
+        api_key_override=api_key_override,
     )
     try:
         ctx = AgentContext(
@@ -451,7 +400,7 @@ async def probe_llm(config: ModelConfig, api_key_override: str | None = None) ->
             "configured_model": config.model,
             "response_model": res.model or provider.last_model or config.model,
             "base_url": config.base_url,
-            "latency_ms": int((perf_counter() - started) * 1000),
+            "latency_ms": int((time.perf_counter() - started) * 1000),
             "input_tokens": res.input_tokens,
             "output_tokens": res.output_tokens,
             "error": None,
@@ -461,7 +410,7 @@ async def probe_llm(config: ModelConfig, api_key_override: str | None = None) ->
             "ok": False,
             "configured_model": config.model,
             "base_url": config.base_url,
-            "latency_ms": int((perf_counter() - started) * 1000),
+            "latency_ms": int((time.perf_counter() - started) * 1000),
             "error": str(exc),
         }
     finally:

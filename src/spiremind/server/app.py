@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,7 +28,9 @@ class AppContext:
 
 
 def _default_web_dist() -> Path:
-    return Path(__file__).resolve().parents[3] / "web" / "dist"
+    package_root = Path(__file__).resolve().parents[1]
+    bundled = package_root / "web_dist"
+    return bundled if (bundled / "index.html").is_file() else package_root.parents[1] / "web" / "dist"
 
 
 def create_app(
@@ -51,8 +54,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        yield
-        await app_ctx.session.stop()
+        try:
+            yield
+        finally:
+            try:
+                await app_ctx.session.stop()
+            finally:
+                app_ctx.session.close()
 
     app = FastAPI(
         title="SpireMind Console API",
@@ -60,6 +68,11 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.ctx = app_ctx
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, error: RequestValidationError) -> JSONResponse:
+        details = [{key: item[key] for key in ("type", "loc", "msg")} for item in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": details})
 
     app.add_middleware(
         CORSMiddleware,

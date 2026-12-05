@@ -13,7 +13,7 @@ from spiremind.domain.state import (
     Scene,
 )
 
-MEMORY = MemoryContext(snapshot_id="test", run={}, working={}, skills=())
+MEMORY = MemoryContext(run={}, working={})
 
 
 def state(scene: Scene, actions: list[Action]) -> GameState:
@@ -131,3 +131,15 @@ def test_outage_combat_uses_visible_survival_action_before_generic_scoring() -> 
 
     assert decision.action.id == "combat:play:defend"
     assert decision.policy_rule == "fallback_avoid_visible_lethal_with_block"
+
+
+def test_low_hp_fallback_ignores_a_dead_enemy_intent() -> None:
+    end = action("combat:end_turn", ActionKind.END_TURN)
+    potion = action("combat:use_potion:0", ActionKind.USE_POTION)
+    current = state(Scene.COMBAT, [end, potion])
+    enemy = Enemy(id="enemy", ref="enemy:0", hp=0, alive=False, intents=(Intent(type="Attack", damage=60),))
+    current = current.model_copy(
+        update={"run": current.run.model_copy(update={"hp": 10}), "combat": CombatState(enemies=(enemy,))}
+    )
+
+    assert conservative_choice(current, MEMORY).action == end

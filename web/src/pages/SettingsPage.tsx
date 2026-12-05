@@ -27,7 +27,7 @@ export function SettingsPage({ sessionStatus }: SettingsPageProps) {
   const [probingBridge, setProbingBridge] = useState(false);
   const [probingLlm, setProbingLlm] = useState(false);
 
-  const isRunning = sessionStatus === "running" || sessionStatus === "stopping";
+  const isActive = sessionStatus === "running" || sessionStatus === "paused" || sessionStatus === "stopping";
 
   const loadSettings = useCallback(async () => {
     try {
@@ -56,8 +56,6 @@ export function SettingsPage({ sessionStatus }: SettingsPageProps) {
         api_key_env: preset.api_key_env,
         json_mode: preset.json_mode,
         calculator_mode: preset.calculator_mode,
-        temperature: preset.temperature,
-        max_tokens: preset.max_tokens,
         extra_body: preset.extra_body ?? {},
       },
     });
@@ -142,7 +140,7 @@ export function SettingsPage({ sessionStatus }: SettingsPageProps) {
             <h2 className="text-base font-bold text-slate-100">{t("settingsTitle")}</h2>
             <button
               type="button"
-              disabled={saving || isRunning}
+              disabled={saving || isActive}
               onClick={() => void handleSave()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-45"
             >
@@ -151,7 +149,7 @@ export function SettingsPage({ sessionStatus }: SettingsPageProps) {
             </button>
           </div>
 
-          {isRunning && (
+          {isActive && (
             <div className="mt-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-200">
               {t("confirmRunningDisabled")}
             </div>

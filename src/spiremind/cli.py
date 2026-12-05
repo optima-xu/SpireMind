@@ -94,11 +94,14 @@ async def _cmd_play(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     cfg = _apply_play_overrides(cfg, args)
     session = AgentSession(cfg)
-    summary = await session.run_until_done(
-        run_mode="attach" if args.attach else "start",
-        policy=args.policy,
-        validate_initial=True,
-    )
+    try:
+        summary = await session.run_until_done(
+            run_mode="attach" if args.attach else "start",
+            policy=args.policy,
+            validate_initial=True,
+        )
+    finally:
+        session.close()
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("outcome") != "error" else 1
 

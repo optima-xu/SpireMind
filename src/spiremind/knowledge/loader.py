@@ -13,15 +13,20 @@ from threading import RLock
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from spiremind.domain.safety import LRU
 from spiremind.domain.state import CardFact, Enemy, GameState
+from spiremind.domain.util import LRU
 
-# --- from knowledge/library.py ---
+SUPPORTED_GAME_VERSION = "0.111.x"
 
 
 def version_matches(pattern: str, version: str) -> bool:
     pattern, version = pattern.removeprefix("v"), version.removeprefix("v")
     return version.startswith(pattern[:-1]) if pattern.endswith("x") else pattern == version
+
+
+def supported_version(version: str) -> bool:
+    """Whether the bundled mechanics models (planner, effects, enemy facts) fit this game version."""
+    return version_matches(SUPPORTED_GAME_VERSION, version)
 
 
 class StrategyPackage(BaseModel):
@@ -128,15 +133,6 @@ class StrategyLibrary:
             (deck_fit, scene_relevance, package) for _, deck_fit, scene_relevance, package in candidates[:k]
         ]
 
-    def retrieve(self, state: GameState, agent: str, k: int = 3, minimum: float = 0.35):
-        return [
-            (round(deck_fit + 0.2 * scene_relevance, 3), package)
-            for deck_fit, scene_relevance, package in self.retrieve_detailed(state, agent, k, minimum)
-        ]
-
-
-# --- from knowledge/enemies.py ---
-
 
 class EnemyMoveFact(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -240,39 +236,33 @@ class EnemyKnowledge:
         }
 
 
-# --- from adapters/storage/cards.py ---
-
-
 class CardDB:
-    """Exact-version static facts only. Runtime hand values always take precedence."""
+    """SQLite cache of exact-version static card facts. Runtime hand values always take precedence."""
 
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS cards (version TEXT, id TEXT, upgraded INTEGER, "
-            "payload TEXT, PRIMARY KEY(version,id,upgraded))"
-        )
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS card_sets (version TEXT PRIMARY KEY, source_version TEXT, "
-            "content_sha256 TEXT, card_count INTEGER)"
-        )
-        self.cache = LRU(1024)
+        # The session may be built on one thread and driven from the event loop on another.
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self._lock = RLock()
+        try:
+            with self.db:
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS cards (version TEXT, id TEXT, upgraded INTEGER, "
+                    "payload TEXT, PRIMARY KEY(version,id,upgraded))"
+                )
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS card_sets (version TEXT PRIMARY KEY, source_version TEXT, "
+                    "content_sha256 TEXT, card_count INTEGER)"
+                )
+        except sqlite3.Error:
+            self.db.close()
+            raise
+        self.cache: LRU = LRU(1024)
         self.generation = 0
-        self.lookup_queries = 0
 
-    def _invalidate(self):
+    def _invalidate(self) -> None:
         self.generation += 1
         self.cache.clear()
-
-    def put(self, fact: CardFact):
-        with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO cards VALUES (?,?,?,?)",
-                (fact.game_version, fact.card_id, fact.upgraded, fact.model_dump_json()),
-            )
-            self._refresh_metadata(fact.game_version)
-        self._invalidate()
 
     @staticmethod
     def _digest(facts: Iterable[CardFact]) -> str:
@@ -283,23 +273,12 @@ class CardDB:
         payload = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
-    def _refresh_metadata(self, version: str) -> None:
-        facts = [
-            CardFact.model_validate_json(row[0])
-            for row in self.db.execute("SELECT payload FROM cards WHERE version=?", (version,))
-        ]
-        sources = ",".join(sorted({fact.source_version for fact in facts}))
-        self.db.execute(
-            "INSERT OR REPLACE INTO card_sets VALUES (?,?,?,?)",
-            (version, sources, self._digest(facts), len(facts)),
-        )
-
     def put_many(self, facts: Iterable[CardFact]) -> int:
         """Replace each supplied version atomically and remove stale rows."""
         groups: dict[str, list[CardFact]] = defaultdict(list)
         for fact in facts:
             groups[fact.game_version].append(fact)
-        with self.db:
+        with self._lock, self.db:
             for version, version_facts in groups.items():
                 self.db.execute("DELETE FROM cards WHERE version=?", (version,))
                 self.db.executemany(
@@ -314,81 +293,71 @@ class CardDB:
                     "INSERT OR REPLACE INTO card_sets VALUES (?,?,?,?)",
                     (version, sources, self._digest(version_facts), len(version_facts)),
                 )
-        self._invalidate()
+            self._invalidate()
         return sum(len(group) for group in groups.values())
 
     def lookup(self, ids: set[str] | set[tuple[str, bool]], version: str) -> list[CardFact]:
         """Fetch base/upgraded identities in one query.
 
-        A bare id means the base card for backward compatibility. Callers that
-        know runtime upgrade state should pass ``(id, upgraded)`` pairs.
+        A bare id means the base card. Callers that know runtime upgrade state should pass
+        ``(id, upgraded)`` pairs.
         """
         requested = {(item if isinstance(item, tuple) else (item, False)) for item in ids}
         missing, result = set(), []
-        for card_id, upgraded in sorted(requested):
-            found, fact = self.cache.get((self.generation, version, card_id, upgraded))
-            if not found:
-                missing.add((card_id, upgraded))
-            elif fact is not None:
-                result.append(fact)
-        # Negative entries are cached too; an unknown card must not cause a query per turn.
-        if missing:
-            names = sorted({identity[0] for identity in missing})
-            placeholders = ",".join("?" for _ in names)
-            self.lookup_queries += 1
-            rows = self.db.execute(
-                f"SELECT id,upgraded,payload FROM cards WHERE version=? AND id IN ({placeholders})",
-                (version, *names),
-            )
-            fetched = {
-                (name, bool(upgraded)): CardFact.model_validate_json(payload)
-                for name, upgraded, payload in rows
-            }
-            for card_id, upgraded in sorted(missing):
-                fact = fetched.get((card_id, upgraded))
-                self.cache.put((self.generation, version, card_id, upgraded), fact)
-                if fact is not None:
+        with self._lock:
+            for card_id, upgraded in sorted(requested):
+                found, fact = self.cache.get((version, card_id, upgraded))
+                if not found:
+                    missing.add((card_id, upgraded))
+                elif fact is not None:
                     result.append(fact)
+            # Negative entries are cached too; an unknown card must not cause a query per turn.
+            if missing:
+                names = sorted({identity[0] for identity in missing})
+                placeholders = ",".join("?" for _ in names)
+                rows = self.db.execute(
+                    f"SELECT id,upgraded,payload FROM cards WHERE version=? AND id IN ({placeholders})",
+                    (version, *names),
+                )
+                fetched = {
+                    (name, bool(upgraded)): CardFact.model_validate_json(payload)
+                    for name, upgraded, payload in rows
+                }
+                for card_id, upgraded in sorted(missing):
+                    fact = fetched.get((card_id, upgraded))
+                    self.cache.put((version, card_id, upgraded), fact)
+                    if fact is not None:
+                        result.append(fact)
         return sorted(result, key=lambda fact: (fact.card_id, fact.upgraded))
 
     def count(self, version: str) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM cards WHERE version=?", (version,)).fetchone()[0]
+        with self._lock:
+            return self.db.execute("SELECT COUNT(*) FROM cards WHERE version=?", (version,)).fetchone()[0]
 
     def metadata(self, version: str) -> dict | None:
-        row = self.db.execute(
-            "SELECT source_version,content_sha256,card_count FROM card_sets WHERE version=?", (version,)
-        ).fetchone()
+        with self._lock:
+            row = self.db.execute(
+                "SELECT source_version,content_sha256,card_count FROM card_sets WHERE version=?", (version,)
+            ).fetchone()
         return {"source_version": row[0], "content_sha256": row[1], "card_count": row[2]} if row else None
 
-    def needs_sync(
-        self,
-        version: str,
-        *,
-        expected_source_version: str | None = None,
-        expected_digest: str | None = None,
-        facts: Iterable[CardFact] | None = None,
-    ) -> bool:
-        rows = self.db.execute("SELECT payload FROM cards WHERE version=?", (version,)).fetchall()
-        if not rows:
+    def needs_sync(self, version: str, *, expected_source_version: str | None = None) -> bool:
+        """True when the stored export for ``version`` is missing, damaged or from another mod build."""
+        with self._lock:
+            metadata = self.metadata(version)
+            if metadata is None or (
+                expected_source_version is not None and metadata["source_version"] != expected_source_version
+            ):
+                return True
+            rows = self.db.execute("SELECT payload FROM cards WHERE version=?", (version,)).fetchall()
+        if not rows or len(rows) != metadata["card_count"]:
             return True
-        if any(
-            "values" not in (fact := json.loads(row[0]))
-            and fact.get("source_version", "").startswith("loaded_game_model:")
-            for row in rows
-        ):
+        try:
+            facts = [CardFact.model_validate_json(payload) for (payload,) in rows]
+        except ValueError:
             return True
-        metadata = self.metadata(version)
-        if metadata is None or metadata["card_count"] != len(rows):
-            return True
-        if expected_source_version is not None and metadata["source_version"] != expected_source_version:
-            return True
-        if facts is not None:
-            expected_digest = self._digest(fact for fact in facts if fact.game_version == version)
-        return expected_digest is not None and metadata["content_sha256"] != expected_digest
+        return self._digest(facts) != metadata["content_sha256"]
 
-    def import_json(self, path: Path) -> int:
-        facts = [CardFact.model_validate(x) for x in json.loads(path.read_text(encoding="utf-8"))]
-        return self.put_many(facts)
-
-    def close(self):
-        self.db.close()
+    def close(self) -> None:
+        with self._lock:
+            self.db.close()

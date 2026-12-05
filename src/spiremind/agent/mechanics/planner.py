@@ -6,8 +6,10 @@ import heapq
 import math
 
 from spiremind.agent.mechanics.effects import (
+    KNOWN_COMBAT_RELICS,
     KNOWN_PLAYER_POWERS,
     MAX_SURVIVAL_SEARCH_TRANSITIONS,
+    UNMODELED_HAND_EFFECTS,
     action_evaluations,
     action_resource_key,
     attack_hit_count_known,
@@ -30,16 +32,13 @@ from spiremind.agent.mechanics.effects import (
     slow_percent,
     spend_and_gain,
     target_for,
+    unmodeled_target_powers,
 )
-from spiremind.domain.state import ActionKind, Scene
-from spiremind.knowledge.loader import version_matches
-
-# --- from decision/planning/combat.py ---
+from spiremind.domain.state import ActionKind, Scene, in_combat
+from spiremind.knowledge.loader import supported_version
 
 
-def visible_offense_plan(
-    state, *, lost_hp_this_turn=False, transition_limit=MAX_SURVIVAL_SEARCH_TRANSITIONS, disabled_cards=()
-):
+def visible_offense_plan(state, *, lost_hp_this_turn=False, transition_limit=MAX_SURVIVAL_SEARCH_TRANSITIONS):
     """Find a bounded full-turn plan for supported visible cards and one target.
 
     Draw remains unknown because pile order is hidden. Explicit HP loss, healing,
@@ -59,7 +58,12 @@ def visible_offense_plan(
         "control_plan": [],
     }
     combat = state.combat
-    if not combat or not version_matches("0.111.x", state.game_version):
+    if (
+        not combat
+        or not supported_version(state.game_version)
+        or any(relic.id not in KNOWN_COMBAT_RELICS for relic in state.run.relics)
+        or any(card.id in UNMODELED_HAND_EFFECTS for card in combat.hand)
+    ):
         return result
     enemies = [enemy for enemy in combat.enemies if enemy.alive]
     if len(enemies) != 1:
@@ -98,9 +102,6 @@ def visible_offense_plan(
             continue
         card = cards.get(action.card_id)
         if not card:
-            continue
-        if card.id in disabled_cards:
-            unsupported_effect = True
             continue
         profile = attack_profile(card, target_index)
         is_attack = card.type.lower() == "attack" or profile is not None
@@ -169,9 +170,6 @@ def visible_offense_plan(
             or card.cost <= combat.energy
             or card.cost > combat.energy + extra_energy
         ):
-            continue
-        if card.id in disabled_cards:
-            unsupported_effect = True
             continue
         profile = attack_profile(card, target_index)
         is_attack = card.type.lower() == "attack" or profile is not None
@@ -415,7 +413,7 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
     the planner abstains instead of forcing a partially searched plan.
     """
     combat = state.combat
-    if not combat:
+    if not combat or not supported_version(state.game_version):
         if search_stats is not None:
             search_stats.update(
                 candidate_actions=0,
@@ -424,13 +422,14 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
                 transitions=0,
                 transition_limit=MAX_SURVIVAL_SEARCH_TRANSITIONS,
                 truncated=False,
-                optimal=True,
+                optimal=False,
+                skipped="unsupported_game_version" if combat else "no_combat",
             )
         return []
 
     groups = {}
     for row in rows:
-        if not row.get("status_effect_known", True):
+        if not row.get("status_effect_known", True) or row.get("draw"):
             continue
         cost = row.get("cost")
         visible_effect = (
@@ -457,6 +456,7 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
     )
     candidate_count = sum(len(options) for _, options in resource_groups)
     card_limit = remaining_card_plays(state)
+    boosted_attacks = max(0, int(player_power_amount(combat, "gigantification_power")))
 
     def hp_after(node):
         reduction = sum(amount for _, _, amount in node["reductions"])
@@ -491,6 +491,7 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
             node["cost"],
             node["consumables"],
             node["card_plays"],
+            node["boosted_attacks_left"],
             node["energy_gain"],
             node["hp"],
             node["tainted_gain"],
@@ -506,6 +507,7 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
         "cost": 0,
         "consumables": 0,
         "card_plays": 0,
+        "boosted_attacks_left": boosted_attacks,
         "energy_gain": 0,
         "hp": state.run.hp,
         "tainted_gain": 0,
@@ -577,6 +579,11 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
                 card_plays = node["card_plays"] + int(not row.get("consumable"))
                 if card_limit is not None and card_plays > card_limit:
                     continue
+                attack = row.get("card_type", "").lower() == "attack"
+                boosts_left = node["boosted_attacks_left"]
+                if attack and boosted_attacks and boosts_left == 0:
+                    # This row still contains the live, boosted attack preview.
+                    continue
                 effect = row.get("nonstacking_effect_key")
                 if effect and effect in node["effects"]:
                     continue
@@ -596,6 +603,7 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
                     "cost": cost,
                     "consumables": node["consumables"] + int(bool(row.get("consumable"))),
                     "card_plays": card_plays,
+                    "boosted_attacks_left": boosts_left - int(attack and boosts_left > 0),
                     "energy_gain": energy_gain,
                     "hp": hp,
                     "tainted_gain": node["tainted_gain"] + row.get("tainted_gain", 0),
@@ -646,22 +654,28 @@ def visible_survival_plan(state, rows, incoming, *, search_stats=None):
     return [row["action_id"] for row in selected]
 
 
-# --- from decision/combat.py ---
-
-
-def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
+def _assess(state, *, lost_hp_this_turn=False):
     combat = state.combat
     if not combat:
         return {}
+    versioned = supported_version(state.game_version)
     unmodeled_player_powers = sorted(
         effect.id
         for effect in combat.powers
         if effect.id not in KNOWN_PLAYER_POWERS
-        or (
-            effect.id in {"plating_power", "pyre_power"}
-            and not version_matches("0.111.x", state.game_version)
-        )
+        or (effect.id in {"plating_power", "pyre_power"} and not versioned)
     )
+    unmodeled_enemy_powers = {
+        enemy.ref: powers
+        for enemy in combat.enemies
+        if enemy.alive and (powers := unmodeled_target_powers(enemy))
+    }
+    unmodeled_relics = sorted(relic.id for relic in state.run.relics if relic.id not in KNOWN_COMBAT_RELICS)
+    mechanics_supported = (
+        versioned and not unmodeled_player_powers and not unmodeled_enemy_powers and not unmodeled_relics
+    )
+    unmodeled_hand_effects = sorted({card.id for card in combat.hand if card.id in UNMODELED_HAND_EFFECTS})
+    proof_supported = mechanics_supported and not unmodeled_hand_effects
     incoming = sum(incoming_from(e) for e in combat.enemies)
     attack_hits = sum(attack_hits_from(e) for e in combat.enemies)
     effective_block = combat.block + end_turn_block(state)
@@ -672,7 +686,6 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         if e.alive
         for i in e.intents
     )
-    versioned = version_matches("0.111.x", state.game_version)
     cards = {c.ref: c for c in combat.hand}
     alive_indices = [index for index, enemy in enumerate(combat.enemies) if enemy.alive]
     sole_enemy_index = alive_indices[0] if len(alive_indices) == 1 else None
@@ -683,9 +696,7 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         if action.kind == ActionKind.PLAY_CARD and c:
             target_index = combat.enemies.index(enemy) if enemy else None
             resources = card_resources(c, combat, target_index)
-            if c.id in disabled_cards:
-                resources["status_effect_known"] = False
-            status_known = resources["status_effect_known"]
+            status_known = mechanics_supported and resources["status_effect_known"]
             projected_incoming = (
                 incoming_after_tainted(combat, resources["tainted_gain"]) if status_known else None
             )
@@ -697,11 +708,12 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
                 "resource_key": action_resource_key(action, c),
                 "cost": c.cost,
                 **resources,
+                "status_effect_known": status_known,
                 "incoming_damage_after_status": projected_incoming,
                 "tainted_incoming_increase": projected_incoming - incoming if status_known else None,
             }
             row["hp_after_cost"] = state.run.hp - resources["hp_loss"]
-            row["self_lethal"] = row["hp_after_cost"] <= 0
+            row["self_lethal"] = status_known and row["hp_after_cost"] <= 0
             block = resources["block_gain"]
             if status_known and not row["self_lethal"] and block is not None and block > 0:
                 row |= {
@@ -719,7 +731,7 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
                 ) - max(0, projected_incoming - effective_block)
             elif status_known and not row["self_lethal"] and resources["tainted_gain"] > 0:
                 row["hp_after_intents"] = row["hp_after_cost"] - max(0, projected_incoming - effective_block)
-            if versioned and enemy and status_known:
+            if enemy and status_known:
                 estimate = simple_damage(
                     c,
                     enemy,
@@ -729,7 +741,7 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
                 )
                 if estimate:
                     verified_lethal = (
-                        status_known and not row["self_lethal"] and estimate["hp_damage"] >= enemy.hp
+                        not resources["draw"] and not row["self_lethal"] and estimate["hp_damage"] >= enemy.hp
                     )
                     neutralized = not row["self_lethal"] and (
                         verified_lethal or estimate["triggers_visible_stun"]
@@ -790,17 +802,23 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
                 "resource_key": action_resource_key(action),
                 "target_ref": enemy.ref if enemy else None,
             }
-            if versioned and (action.item_id or "").lower() == "weak_potion" and enemy:
-                # Reapplying Weak while already active adds duration, not extra reduction.
-                # Current Tainted is already included in the intent. Applying Weak
-                # to that combined number would also reduce the Tainted damage.
-                blocked = not known_target_effects(enemy) or player_power_amount(combat, "tainted_power") > 0
-                reduction = (
-                    sum(
-                        ((i.damage or 0) - math.floor((i.damage or 0) * 0.75)) * (i.hits or 1)
-                        for i in enemy.intents
+            if mechanics_supported and (action.item_id or "").lower() == "weak_potion" and enemy:
+                attack_intents = [intent for intent in enemy.intents if "attack" in intent.type.lower()]
+                blocked = (
+                    power(enemy, "weak_power") is not None
+                    or any(
+                        player_power_amount(combat, effect) > 0
+                        for effect in ("tainted_power", "vulnerable_power")
                     )
-                    if not power(enemy, "weak_power") and not blocked
+                    or any(
+                        intent.damage is None
+                        or intent.total_damage not in {None, intent.damage * (intent.hits or 1)}
+                        for intent in attack_intents
+                    )
+                )
+                reduction = (
+                    sum((i.damage - math.floor(i.damage * 0.75)) * (i.hits or 1) for i in attack_intents)
+                    if not blocked
                     else 0
                 )
                 row |= {
@@ -816,7 +834,7 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         action.card_id for action in state.legal_actions if action.kind == ActionKind.PLAY_CARD
     }
     extra_energy = sum(row.get("energy_gain", 0) for row in choices if row.get("card_ref") in legal_card_refs)
-    if extra_energy > 0:
+    if mechanics_supported and extra_energy > 0:
         for card in combat.hand:
             if (
                 card.ref in legal_card_refs
@@ -840,8 +858,23 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
                     **resources,
                 }
             )
+    skip_reason = next(
+        (
+            reason
+            for reason, blocked in (
+                ("unknown_intent_damage", unknown),
+                ("unsupported_game_version", not versioned),
+                ("unmodeled_player_power", unmodeled_player_powers),
+                ("unmodeled_enemy_power", unmodeled_enemy_powers),
+                ("unmodeled_relic", unmodeled_relics),
+                ("unmodeled_hand_effect", unmodeled_hand_effects),
+            )
+            if blocked
+        ),
+        None,
+    )
     search_stats = {}
-    if unknown or unmodeled_player_powers:
+    if skip_reason is not None:
         survival_plan = []
         search_stats.update(
             candidate_actions=0,
@@ -851,18 +884,19 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
             transition_limit=MAX_SURVIVAL_SEARCH_TRANSITIONS,
             truncated=False,
             optimal=False,
-            skipped="unknown_intent_damage" if unknown else "unmodeled_player_power",
+            skipped=skip_reason,
         )
     else:
         survival_plan = visible_survival_plan(state, planning_rows, incoming, search_stats=search_stats)
     one_step_survival = (
         []
-        if unknown or unmodeled_player_powers
+        if unknown or not proof_supported
         else [
             r["action_id"]
             for r in choices
             if r.get("status_effect_known", True)
             and not r.get("self_lethal", False)
+            and not r.get("draw")
             and (
                 r.get("hp_after_intents", 0) > 0
                 or (r.get("removed_incoming_damage", 0) > 0 and r.get("hp_after_intents_if_played", 0) > 0)
@@ -875,7 +909,7 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         for action in state.legal_actions
         if action.kind in {ActionKind.PLAY_CARD, ActionKind.USE_POTION}
     ]
-    offense = visible_offense_plan(state, lost_hp_this_turn=lost_hp_this_turn, disabled_cards=disabled_cards)
+    offense = visible_offense_plan(state, lost_hp_this_turn=lost_hp_this_turn)
     unresolved_attack_combo = any(
         row.get("card_type", "").lower() == "attack"
         and "hp_damage" in row
@@ -884,17 +918,18 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         for row in choices
     )
     effects_complete = (
-        not unmodeled_player_powers
+        proof_supported
         and all(
             rows_by_id.get(action.id, {}).get("survival_effect_complete", False)
             or rows_by_id.get(action.id, {}).get("intent_reduction_estimate", 0) > 0
             for action in effect_actions
         )
         and (not unresolved_attack_combo or offense["complete"])
+        and (not player_power_amount(combat, "gigantification_power") or offense["complete"])
         and not search_stats.get("truncated", False)
     )
     survival_known = not unknown and effects_complete
-    if unknown:
+    if unknown or not proof_supported:
         survival_status = "unknown"
     elif (
         loss < state.run.hp
@@ -908,9 +943,8 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         survival_status = "dead"
     else:
         survival_status = "unknown"
-    boss_name_matches = bool(
-        state.run.boss and any(e.name == state.run.boss for e in combat.enemies if e.alive)
-    )
+    boss_names = {state.run.boss, state.run.second_boss} - {""}
+    boss_name_matches = any(enemy.alive and enemy.name in boss_names for enemy in combat.enemies)
     boss_floor = state.run.floor > 0 and state.run.floor % 17 == 0
     visible_cards = (*combat.hand, *combat.draw.cards, *combat.discard.cards)
     vulnerable_sources_remaining = sum(
@@ -1046,18 +1080,19 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
                 ),
             }
         )
+    known_damage = proof_supported and not unknown
     result = {
         "scope": "visible attack intents plus supported Plating; other end-turn/hidden effects excluded",
         "end_turn_block_gain": end_turn_block(state),
-        "in_boss_fight": bool(state.run.boss and (boss_name_matches or boss_floor)),
+        "in_boss_fight": bool(boss_names and (boss_name_matches or boss_floor)),
         "incoming_attack_damage": incoming,
         "incoming_attack_hits": attack_hits if attack_hit_count_known(combat) else None,
         "intent_hits_incomplete": not attack_hit_count_known(combat),
         "unblocked_attack_damage": loss,
         "hp_after_intents_if_end_now": state.run.hp - loss,
-        "minimum_additional_block_to_survive": (None if unknown else max(0, loss - state.run.hp + 1)),
-        "visible_survival_margin_if_end_now": None if unknown else state.run.hp - loss,
-        "same_attack_twice_hp_scenario": None if unknown else state.run.hp - 2 * loss,
+        "minimum_additional_block_to_survive": max(0, loss - state.run.hp + 1) if known_damage else None,
+        "visible_survival_margin_if_end_now": state.run.hp - loss if known_damage else None,
+        "same_attack_twice_hp_scenario": state.run.hp - 2 * loss if known_damage else None,
         "intent_damage_incomplete": unknown,
         "visible_survival_plan": survival_plan,
         "survival_search": search_stats,
@@ -1090,7 +1125,10 @@ def _assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
         "player_tainted": player_power_amount(combat, "tainted_power"),
         "draw_blocked_now": player_power_amount(combat, "no_draw_power") > 0,
         "unmodeled_player_powers": unmodeled_player_powers,
-        "disabled_card_mechanics": sorted(disabled_cards),
+        "unmodeled_enemy_powers": unmodeled_enemy_powers,
+        "unmodeled_relics": unmodeled_relics,
+        "unmodeled_hand_effects": unmodeled_hand_effects,
+        "mechanics_supported": proof_supported,
         "damage_caps": [
             {"enemy": e.ref, "remaining_hits": p.amount, "text": p.description}
             for e in combat.enemies
@@ -1109,24 +1147,25 @@ def forced_combat_selection_action(state):
     Selecting a card here applies the picker operation; it does not play the card.
     Prefer a visible unplayable Status/Curse so useful hand actions stay available.
     """
-    if state.scene != Scene.CARD_SELECTION:
+    if state.scene != Scene.CARD_SELECTION or not in_combat(state):
         return None
     facts = facts_of(state.scene_facts)
-    if not facts.get("in_combat") or facts.get("operation") != "exhaust":
+    if facts.get("operation") != "exhaust":
         return None
     cards = {choice.card.ref: choice.card for choice in state.choices if choice.card}
     ranked = []
     for action in state.legal_actions:
+        if action.kind != ActionKind.SELECT_CARD:
+            continue
         card = cards.get(action.card_id)
         if not card:
             continue
         keywords = {x.lower() for x in card.keywords}
-        disposable = card.type in {"status", "curse"} or "unplayable" in keywords
-        if disposable:
-            ranked.append(("unplayable" in keywords, card.type == "status", action))
+        if "unplayable" in keywords or card.unplayable_reason == "unplayable":
+            ranked.append((card.type == "status", action))
     if not ranked:
         return None
-    return max(ranked, key=lambda row: row[:2])[2], "exhaust_unplayable_card"
+    return max(ranked, key=lambda row: row[0])[1], "exhaust_unplayable_card"
 
 
 def forced_survival_action(state, facts, potion_fraction=0.20):
@@ -1135,7 +1174,7 @@ def forced_survival_action(state, facts, potion_fraction=0.20):
     The guard is conservative and does not claim to solve the combat. A verified
     visible lethal sequence takes priority; estimates are limited to v0.111.x mechanics.
     """
-    if not state.combat or not facts:
+    if not state.combat or not facts or not facts.get("mechanics_supported"):
         return None
     rows = facts["evaluated_actions"]
     by_id = {a.id: a for a in state.legal_actions}
@@ -1156,7 +1195,9 @@ def forced_survival_action(state, facts, potion_fraction=0.20):
         control = [
             r
             for r in rows
-            if r.get("triggers_visible_stun") and (r.get("hp_after_intents_if_played") or 0) > 0
+            if r.get("triggers_visible_stun")
+            and not r.get("draw")
+            and (r.get("hp_after_intents_if_played") or 0) > 0
         ]
         if control:
             best = max(control, key=lambda r: (r["hp_after_intents_if_played"], r["hp_damage"]))
@@ -1196,7 +1237,9 @@ def early_boss_potion_action(state, facts):
     if (
         not state.combat
         or not facts.get("in_boss_fight")
-        or not version_matches("0.111.x", state.game_version)
+        or not facts.get("mechanics_supported")
+        or facts.get("intent_damage_incomplete")
+        or facts.get("hp_after_intents_if_end_now", 0) <= 0
         or state.combat.turn > 3
         or state.run.hp > state.run.max_hp * 0.75
         or facts.get("verified_lethal_plan")
@@ -1236,7 +1279,7 @@ def early_boss_potion_action(state, facts):
     return None
 
 
-def assess(state, *, lost_hp_this_turn=False, disabled_cards=()):
+def assess(state, *, lost_hp_this_turn=False):
     """Parse each immutable public fact once per complete decision assessment."""
     with parsed_scope():
-        return _assess(state, lost_hp_this_turn=lost_hp_this_turn, disabled_cards=disabled_cards)
+        return _assess(state, lost_hp_this_turn=lost_hp_this_turn)

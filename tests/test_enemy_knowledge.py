@@ -1,13 +1,13 @@
 import json
 
-from spiremind.agent.context import ContextCompiler
+from spiremind.agent.prompt import ContextCompiler
 from spiremind.domain.decision import ContextBudget, MemoryContext
 from spiremind.domain.state import Enemy
 from spiremind.knowledge.loader import CardDB, EnemyKnowledge, StrategyLibrary
 
 
 def empty_memory() -> MemoryContext:
-    return MemoryContext(snapshot_id="test", run={}, working={}, skills=())
+    return MemoryContext(run={}, working={})
 
 
 def test_bundled_enemy_catalog_is_complete_and_versioned():

@@ -22,17 +22,20 @@ const EMPTY_SNAPSHOT: SessionSnapshot = {
     output_tokens: 0,
   },
   last_error: null,
+  catalog_warning: null,
 };
 
 export function useSessionSocket() {
   const [snapshot, setSnapshot] = useState<SessionSnapshot>(EMPTY_SNAPSHOT);
   const [wsConnected, setWsConnected] = useState(false);
   const retryRef = useRef(0);
+  const socketUpdates = useRef(0);
 
   const refreshSnapshot = useCallback(async () => {
+    const before = socketUpdates.current;
     try {
       const next = await api.getSession();
-      setSnapshot(next);
+      if (socketUpdates.current === before) setSnapshot(next);
     } catch {
       // Ignore transient initial load errors while server boots.
     }
@@ -67,6 +70,7 @@ export function useSessionSocket() {
         if (disposed) return;
         try {
           const msg = JSON.parse(event.data) as WsEvent;
+          socketUpdates.current += 1;
           setSnapshot((prev) => applyWsEvent(prev, msg));
         } catch {
           // Ignore malformed WS payloads.
@@ -78,12 +82,12 @@ export function useSessionSocket() {
       };
 
       socket.onclose = () => {
+        if (disposed) return;
         setWsConnected(false);
         if (pingTimer !== null) {
           window.clearInterval(pingTimer);
           pingTimer = null;
         }
-        if (disposed) return;
         const delayMs = Math.min(8000, 600 * Math.pow(1.6, retryRef.current));
         retryRef.current += 1;
         reconnectTimer = window.setTimeout(connect, delayMs);
@@ -123,6 +127,7 @@ function applyWsEvent(prev: SessionSnapshot, event: WsEvent): SessionSnapshot {
         state_view: event.data.state_view,
         combat_assessment: event.data.combat_assessment,
         run_context: event.data.run_context,
+        catalog_warning: event.data.catalog_warning,
       };
     case "decision_made": {
       const nextRecent = [...prev.recent_steps, event.data.step_record].slice(-200);
@@ -133,16 +138,14 @@ function applyWsEvent(prev: SessionSnapshot, event: WsEvent): SessionSnapshot {
         recent_steps: nextRecent,
       };
     }
-    case "run_finished":
-      return {
-        ...prev,
-        status: "idle",
-      };
     case "error":
       return {
         ...prev,
-        last_error: event.data.message ?? event.data.error ?? prev.last_error,
+        last_error: event.data.message,
       };
+    case "warning":
+      return event.data.stage === "card_catalog" ? { ...prev, catalog_warning: event.data.message } : prev;
+    case "run_finished":
     case "pong":
     default:
       return prev;

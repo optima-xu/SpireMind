@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
 _SECRET_KEY_PARTS = ("key", "token", "secret", "password", "authorization", "credential", "bearer")
+DEFAULT_MAX_TOKENS = 600
+_MODEL_NULLABLE_DEFAULTS = ("max_tokens", "temperature")
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
@@ -22,6 +24,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "model": "deepseek-chat",
         "api_key_env": "DEEPSEEK_API_KEY",
         "json_mode": True,
+        "calculator_mode": "auto",
         "extra_body": {"thinking": {"type": "disabled"}},
     },
     "openai": {
@@ -30,6 +33,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "model": "gpt-4o-mini",
         "api_key_env": "OPENAI_API_KEY",
         "json_mode": True,
+        "calculator_mode": "auto",
         "extra_body": {},
     },
     "ollama": {
@@ -38,25 +42,24 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "model": "qwen2.5:14b",
         "api_key_env": "OLLAMA_API_KEY",
         "json_mode": False,
+        "calculator_mode": "auto",
         "extra_body": {},
     },
 }
 
 
 class Settings(BaseModel):
-    model_config = ConfigDict(extra="ignore", validate_assignment=True)
+    model_config = ConfigDict(extra="ignore", validate_assignment=True, allow_inf_nan=False)
 
 
 class ModelConfig(Settings):
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-5.4-mini"
-    api_key_env: str = "OPENAI_API_KEY"
+    api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     timeout_seconds: float = Field(default=60.0, gt=0)
     attempts: int = Field(default=3, ge=1, le=5)
-    backoff_seconds: float = Field(default=1.0, ge=0)
-    retry_budget_seconds: float = Field(default=180.0, ge=0)
     temperature: float | None = Field(default=0.1, ge=0, le=2)
-    max_tokens: int | None = Field(default=600, ge=128)
+    max_tokens: int | None = Field(default=DEFAULT_MAX_TOKENS, ge=128)
     max_completion_tokens: int | None = Field(default=None, ge=128)
     reasoning_effort: str | None = None
     json_mode: bool = False
@@ -65,6 +68,16 @@ class ModelConfig(Settings):
     calculator_max_rounds: int = Field(default=4, ge=1, le=8)
     require_exact_model: bool = False
 
+    @field_validator(*_MODEL_NULLABLE_DEFAULTS, mode="before")
+    @classmethod
+    def disabled_toml_value(cls, value: Any) -> Any:
+        return None if value is False else value
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        return _validate_http_endpoint(value)
+
 
 class GameConfig(Settings):
     base_url: str = "http://127.0.0.1:8080"
@@ -72,7 +85,11 @@ class GameConfig(Settings):
     transition_timeout: float = Field(default=8.0, gt=0)
     character: str = "ironclad"
     ascension: int = Field(default=0, ge=0, le=20)
-    retry_budget_seconds: float = Field(default=30.0, ge=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def normalize_endpoint(cls, value: str) -> str:
+        return canonical_bridge_url(value)
 
 
 class RuntimeConfig(Settings):
@@ -81,18 +98,15 @@ class RuntimeConfig(Settings):
     context_tokens: int = Field(default=4000, ge=256)
     max_context_tokens: int = Field(default=16000, ge=512)
     max_steps: int = Field(default=3000, ge=1)
-    max_errors: int = Field(default=5, ge=1)
     error_retry_seconds: float = Field(default=180.0, ge=0)
     max_total_tokens: int | None = Field(default=None, gt=0)
     max_seconds: int | float | None = Field(default=None, gt=0)
     allow_fallback: bool = True
-    verify_effects: bool = True
 
 
 class StrategyConfig(Settings):
     combat_guards: bool = True
     boss_potion_damage_fraction: float = Field(default=0.20, ge=0.0, le=1.0)
-    policy_version: str = "v2"
 
 
 class ServerConfig(Settings):
@@ -234,22 +248,35 @@ def redact_config(config: Config) -> dict[str, Any]:
     return data
 
 
+def _validate_http_endpoint(url: str) -> str:
+    url = url.strip()
+    try:
+        parsed = urlparse(url)
+        valid = (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.port != 0
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+            and not any(char.isspace() for char in url)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Endpoint must be an HTTP(S) URL without credentials, a query or a fragment")
+    return url
+
+
 def canonical_bridge_url(url: str) -> str:
-    parsed = urlparse(url.strip())
-    scheme = (parsed.scheme or "http").lower()
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
+    parsed = urlparse(_validate_http_endpoint(url))
+    scheme, host, port = parsed.scheme, parsed.hostname or "", parsed.port
+    netloc = f"[{host}]" if ":" in host else host
     default_port = {"http": 80, "https": 443}.get(scheme)
-    if port == default_port:
-        netloc = host
-    elif port is not None:
-        netloc = f"{host}:{port}"
-    else:
-        netloc = parsed.netloc.lower()
-    path = parsed.path.rstrip("/")
-    if path.endswith("/mcp"):
-        path = path[:-4]
-    return urlunparse((scheme, netloc, path or "", "", "", ""))
+    if port is not None and port != default_port:
+        netloc += f":{port}"
+    return urlunparse((scheme, netloc, parsed.path.rstrip("/").removesuffix("/mcp"), "", "", ""))
 
 
 def load_config(config_path: Path | None = None, *, env_path: Path | None = None) -> Config:
@@ -261,16 +288,12 @@ def load_config(config_path: Path | None = None, *, env_path: Path | None = None
         raw = tomllib.loads(target.read_text(encoding="utf-8-sig"))
     cfg = Config.model_validate(raw)
 
-    model_updates: dict[str, Any] = {}
     if env_model := os.getenv("SPIREMIND_MODEL", "").strip():
-        model_updates["model"] = env_model
+        cfg.model.model = env_model
     if env_base := os.getenv("SPIREMIND_BASE_URL", "").strip():
-        model_updates["base_url"] = env_base
-    if model_updates:
-        cfg = cfg.model_copy(update={"model": cfg.model.model_copy(update=model_updates)})
-
+        cfg.model.base_url = env_base
     if env_game := os.getenv("SPIREMIND_GAME_URL", "").strip():
-        cfg = cfg.model_copy(update={"game": cfg.game.model_copy(update={"base_url": env_game})})
+        cfg.game.base_url = env_game
 
     return cfg
 
@@ -280,49 +303,37 @@ def _toml_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
-    if isinstance(value, Path):
-        return json.dumps(str(value).replace("\\", "/"))
     if isinstance(value, str):
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(v) for v in value) + "]"
     if isinstance(value, dict):
-        items = ", ".join(
-            f"{json.dumps(str(k))} = {_toml_value(v)}" for k, v in value.items() if v is not None
-        )
+        items = ", ".join(f"{_toml_value(k)} = {_toml_value(v)}" for k, v in value.items() if v is not None)
         return "{ " + items + " }"
-    return json.dumps(value)
-
-
-def _dump_toml_section(lines: list[str], header: str, data: dict[str, Any]) -> None:
-    lines.append(f"[{header}]")
-    nested: list[tuple[str, dict[str, Any]]] = []
-    for k, v in data.items():
-        if v is None:
-            continue
-        if isinstance(v, dict):
-            if v:
-                nested.append((f"{header}.{k}", v))
-            continue
-        lines.append(f"{k} = {_toml_value(v)}")
-    lines.append("")
-    for sub_header, sub_dict in nested:
-        _dump_toml_section(lines, sub_header, sub_dict)
+    raise ValueError("Settings contain a value that TOML cannot represent")
 
 
 def render_config_toml(config: Config) -> str:
-    raw = config.model_dump(mode="json")
     lines = ["# Generated by SpireMind configuration manager", ""]
-    for section in ("model", "game", "runtime", "strategy", "server"):
-        _dump_toml_section(lines, section, raw[section])
+    for section, values in redact_config(config).items():
+        lines.append(f"[{section}]")
+        if section == "model":
+            for key in _MODEL_NULLABLE_DEFAULTS:
+                if values[key] is None:
+                    values[key] = False
+        lines.extend(f"{key} = {_toml_value(value)}" for key, value in values.items() if value is not None)
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _atomic_write(target: Path, content: str) -> None:
+def _atomic_write(target: Path, content: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(target)
+    try:
+        tmp.write_bytes(content)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def save_settings(
@@ -332,25 +343,38 @@ def save_settings(
     new_api_key: str | None = None,
 ) -> None:
     """Persist validated settings to TOML and optionally update the configured `.env` API key."""
-    _atomic_write(config_path, render_config_toml(config))
+    rendered = render_config_toml(config).encode("utf-8")
+    if new_api_key is not None and any(ord(char) < 32 or char in "\x85\u2028\u2029" for char in new_api_key):
+        raise ValueError("API key must be a single line without control characters")
+    clean_key = (new_api_key or "").strip()
+    if not clean_key:
+        _atomic_write(config_path, rendered)
+        return
+    if config_path.resolve() == env_path.resolve():
+        raise ValueError("Settings and the API key require separate files")
 
-    if new_api_key is not None and new_api_key.strip():
-        clean_key = new_api_key.strip()
-        if "\n" in clean_key or "\r" in clean_key:
-            raise ValueError("API key must not contain newlines")
-        env_var = config.model.api_key_env
-        existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
-        updated_lines: list[str] = []
-        replaced = False
-        for line in existing_lines:
-            match = ENV_LINE.match(line)
-            if match and match.group(1) == env_var:
-                if not replaced:
-                    updated_lines.append(f"{env_var}={clean_key}")
-                    replaced = True
-                continue
-            updated_lines.append(line)
-        if not replaced:
-            updated_lines.append(f"{env_var}={clean_key}")
-        _atomic_write(env_path, "\n".join(updated_lines).rstrip() + "\n")
-        os.environ[env_var] = clean_key
+    env_var = config.model.api_key_env
+    if re.fullmatch(r"[A-Za-z0-9._~+/=:-]+", clean_key):
+        env_value = clean_key
+    else:
+        env_value = '"' + clean_key.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    existing_lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.exists() else []
+    updated_lines = [
+        line
+        for line in existing_lines
+        if (match := ENV_LINE.match(line)) is None or match.group(1) != env_var
+    ]
+    updated_lines.append(f"{env_var}={env_value}")
+    env_content = ("\n".join(updated_lines) + "\n").encode("utf-8")
+    previous = config_path.read_bytes() if config_path.exists() else None
+
+    _atomic_write(config_path, rendered)
+    try:
+        _atomic_write(env_path, env_content)
+    except OSError:
+        if previous is None:
+            config_path.unlink(missing_ok=True)
+        else:
+            _atomic_write(config_path, previous)
+        raise
+    os.environ[env_var] = clean_key

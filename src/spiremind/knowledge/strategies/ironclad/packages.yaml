@@ -40,7 +40,6 @@
   - dominate
   payoffs:
   - sword_boomerang
-  - heavy_blade
   - twin_strike
   goals:
   - strength

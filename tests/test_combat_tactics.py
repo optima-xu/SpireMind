@@ -28,13 +28,13 @@ from spiremind.domain.state import (
     Enemy,
     GameState,
     Intent,
+    Item,
     Pile,
     Power,
     PublicFacts,
     RunState,
     Scene,
 )
-from spiremind.llm.calculator import execute_calculator
 
 
 @pytest.fixture
@@ -65,6 +65,15 @@ def test_multi_enemy_boss_is_detected_by_boss_floor(cases):
     state = state.model_copy(update={"run": state.run.model_copy(update={"floor": 17, "boss": "Boss Squad"})})
 
     assert assess(state)["in_boss_fight"] is True
+
+    enemy = state.combat.enemies[0].model_copy(update={"name": "Second Boss"})
+    second_boss = state.model_copy(
+        update={
+            "run": state.run.model_copy(update={"floor": 18, "second_boss": enemy.name}),
+            "combat": state.combat.model_copy(update={"enemies": (enemy,)}),
+        }
+    )
+    assert assess(second_boss)["in_boss_fight"] is True
 
 
 def test_damage_caps_multihit_and_strength_ownership(cases):
@@ -171,6 +180,24 @@ def two_defend_state(base, hp=2, incoming=10):
             "legal_actions": (end,) + actions,
         }
     )
+
+
+@pytest.mark.parametrize("unsupported", ["version", "relic"])
+def test_unmodeled_combat_keeps_previews_without_claiming_survival(cases, unsupported):
+    state = two_defend_state(cases["fatal_one"])
+    if unsupported == "version":
+        state = state.model_copy(update={"game_version": "v0.112.0"})
+    else:
+        run = state.run.model_copy(update={"relics": state.run.relics + (Item(id="unknown_relic"),)})
+        state = state.model_copy(update={"run": run})
+
+    facts = assess(state)
+
+    assert facts["survival_status"] == "unknown"
+    assert facts["visible_survival_plan"] == []
+    assert not facts["survival_search"]["optimal"]
+    assert any("live_block" in row["forecast"] for row in facts["action_evaluations"])
+    assert forced_survival_action(state, facts) is None
 
 
 def two_enemy_state(base, hp=5, attacks=(4, 6), enemy_hp=6):
@@ -538,6 +565,20 @@ def test_weak_reduction_on_one_target_is_not_stacked(cases):
     assert all(row["intent_reduction_estimate"] == 3 for row in facts["evaluated_actions"])
     assert facts["visible_survival_plan"] == []
     assert facts["survival_status"] == "dead"
+
+
+@pytest.mark.parametrize("vulnerable", [False, True])
+def test_weak_potion_abstains_when_base_damage_cannot_be_recovered(cases, vulnerable):
+    state = cases["fatal_zero"]
+    intent = Intent(type="Attack", damage=13, hits=1, total_damage=13 if vulnerable else 14)
+    enemy = state.combat.enemies[0].model_copy(update={"intents": (intent,)})
+    powers = (Power(id="vulnerable_power", amount=1),) if vulnerable else ()
+    state = state.model_copy(
+        update={"combat": state.combat.model_copy(update={"enemies": (enemy,), "powers": powers})}
+    )
+
+    row = next(row for row in assess(state)["evaluated_actions"] if row.get("consumable"))
+    assert row["intent_reduction_estimate"] == 0
 
 
 def test_unknown_attack_damage_never_counts_as_zero_damage(cases):
@@ -1214,6 +1255,127 @@ def status_state(card, *, hp=11, damage=15, hits=1, powers=(), enemy_powers=()):
     )
 
 
+@pytest.mark.parametrize("held_card", ["decay", "normality"])
+def test_unmodeled_held_curse_prevents_hard_turn_predictions(held_card):
+    defend = Card(id="defend", ref="defend", type="skill", cost=1, values=PublicFacts.of({"Block": 5}))
+    state = status_state(defend, hp=6, damage=10)
+    curse = Card(id=held_card, ref="curse", type="curse", cost=-1)
+    state = state.model_copy(update={"combat": state.combat.model_copy(update={"hand": (defend, curse)})})
+
+    facts = assess(state)
+    assert facts["unmodeled_hand_effects"] == [held_card]
+    assert facts["survival_status"] == "unknown"
+    assert not facts["visible_survival_plan"]
+    assert forced_survival_action(state, facts) is None
+    assert facts["action_evaluations"][0]["forecast"]["live_block"] == 5
+
+
+def test_star_cost_cannot_be_reused_to_prove_survival():
+    cloak = Card(
+        id="cloak_of_stars",
+        ref="cloak:1",
+        type="skill",
+        cost=0,
+        star_cost=1,
+        values=PublicFacts.of({"Block": 5}),
+    )
+    state = status_state(cloak, hp=5, damage=13)
+    hand = (cloak, cloak.model_copy(update={"ref": "cloak:2"}))
+    second_play = state.legal_actions[1].model_copy(update={"id": "play:second", "card_id": "cloak:2"})
+    state = state.model_copy(
+        update={
+            "combat": state.combat.model_copy(update={"hand": hand, "stars": 1}),
+            "legal_actions": (*state.legal_actions, second_play),
+        }
+    )
+
+    assert forced_survival_action(state, assess(state)) is None
+
+
+def test_vicious_triggered_draw_cannot_prove_the_following_attack():
+    bash = Card(
+        id="bash",
+        ref="bash",
+        type="attack",
+        cost=2,
+        values=PublicFacts.of({"Damage": 8, "VulnerablePower": 2}),
+    )
+    strike = Card(id="strike", ref="strike", type="attack", cost=1, values=PublicFacts.of({"Damage": 22}))
+    state = status_state(bash)
+    strike_action = state.legal_actions[1].model_copy(update={"id": "play:strike", "card_id": strike.ref})
+    combat = state.combat.model_copy(update={"hand": (bash, strike), "energy": 3, "draw": Pile(count=1)})
+    state = state.model_copy(
+        update={"combat": combat, "legal_actions": (*state.legal_actions, strike_action)}
+    )
+    assert assess(state)["verified_lethal_plan"] == ["play:card", "play:strike"]
+
+    state = state.model_copy(
+        update={"combat": combat.model_copy(update={"powers": (Power(id="vicious_power", amount=1),)})}
+    )
+    facts = assess(state)
+    assert facts["evaluated_actions"][0]["draw"] == 1
+    assert not facts["verified_lethal_plan"]
+    assert forced_survival_action(state, facts) is None
+
+
+def test_survival_against_two_targets_cannot_reuse_a_single_attack_boost():
+    strike = Card(id="strike", ref="strike:1", type="attack", cost=1, values=PublicFacts.of({"Damage": 18}))
+    state = status_state(strike, hp=5, damage=10, powers=(Power(id="gigantification_power", amount=1),))
+    enemy = state.combat.enemies[0].model_copy(update={"hp": 16, "max_hp": 16})
+    combat = state.combat.model_copy(
+        update={
+            "energy": 2,
+            "hand": (strike, strike.model_copy(update={"ref": "strike:2"})),
+            "enemies": (enemy, enemy.model_copy(update={"ref": "enemy:1"})),
+        }
+    )
+    state = state.model_copy(
+        update={
+            "combat": combat,
+            "legal_actions": (
+                state.legal_actions[0],
+                state.legal_actions[1].model_copy(update={"target_id": enemy.ref}),
+                Action(
+                    id="play:second",
+                    decision_id="d",
+                    kind=ActionKind.PLAY_CARD,
+                    card_id="strike:2",
+                    target_id="enemy:1",
+                ),
+            ),
+        }
+    )
+    assert not assess(state)["visible_survival_plan"]
+    assert forced_survival_action(state, assess(state)) is None
+    two_boosts = combat.model_copy(update={"powers": (Power(id="gigantification_power", amount=2),)})
+    assert assess(state.model_copy(update={"combat": two_boosts}))["visible_survival_plan"] == [
+        "play:card",
+        "play:second",
+    ]
+
+
+async def test_verified_emergency_survival_precedes_free_rage():
+    defend = Card(id="defend", ref="defend", type="skill", cost=1, values=PublicFacts.of({"Block": 10}))
+    rage = Card(id="rage", ref="rage", type="skill", cost=0, values=PublicFacts.of({"Power": 3}))
+    strike = Card(id="strike", ref="strike", type="attack", cost=1, values=PublicFacts.of({"Damage": 6}))
+    state = status_state(defend, hp=5, damage=14)
+    state = state.model_copy(
+        update={
+            "combat": state.combat.model_copy(update={"hand": (defend, rage, strike)}),
+            "legal_actions": (
+                *state.legal_actions,
+                Action(id="play:rage", decision_id="d", kind=ActionKind.PLAY_CARD, card_id=rage.ref),
+                Action(id="play:strike", decision_id="d", kind=ActionKind.PLAY_CARD, card_id=strike.ref),
+            ),
+        }
+    )
+
+    assert free_rage_action(state).card_id == rage.ref
+    decision = await CombatStrategy().decide(state, None)
+    assert decision.action.card_id == defend.ref
+    assert decision.policy_rule == "avoid_visible_lethal_with_block"
+
+
 def test_tainted_block_recalculates_incoming_before_claiming_survival():
     card = Card(
         id="defend_ironclad",
@@ -1699,17 +1861,12 @@ def test_unmovable_counter_remains_unknown_even_when_next_card_preview_is_double
         ("revision_217", "body_slam", "live_damage_per_hit", 28),
     ],
 )
-def test_grounded_calculator_uses_live_owner_previews_without_readding_bonuses(
+def test_action_evaluations_use_live_owner_previews_without_readding_bonuses(
     live_cases, case, card_id, field, value
 ):
     state = live_cases[case]
     card = next(c for c in state.combat.hand if c.id == card_id)
     action = next(a for a in state.legal_actions if a.card_id == card.ref)
-    evaluations = action_evaluations(state, assess(state))
-    result = execute_calculator(json.dumps({"action_ids": [action.id]}), evaluations)
-    facts = json.loads(result[0]["result"])
+    facts = next(row for row in action_evaluations(state, assess(state)) if row["action_id"] == action.id)
     assert facts["forecast"][field] == value
     assert (facts["revision"], facts["decision_id"]) == (state.revision, state.decision_id)
-    assert execute_calculator('{"action_ids":["stale-action"]}', evaluations) == [
-        {"error": "unknown_current_action"}
-    ]

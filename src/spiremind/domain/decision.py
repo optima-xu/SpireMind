@@ -1,17 +1,16 @@
-"""Decision contracts, run goals, token budgets, provider & environment ports."""
+"""Decision contracts, run memory, token budgets, provider & environment ports."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Annotated, Protocol
-from uuid import uuid4
+from typing import Annotated, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from spiremind.domain.state import Action, ActionResult, GameState
+from spiremind.domain.state import Action, ActionResult, CardFact, GameState
 
-# --- from core/decision.py ---
+# --- Model output and decisions ---
 
 RoutePreference = Annotated[str, Field(max_length=120)]
 
@@ -31,7 +30,6 @@ class ModelChoice(BaseModel):
     reason: str = Field(max_length=800)
     confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
     strategy_update: StrategyUpdate | None = None
-    forecast: dict[str, int] | None = Field(default=None, max_length=6)
 
 
 class Decision(BaseModel):
@@ -45,12 +43,11 @@ class Decision(BaseModel):
     calculations: list[dict[str, str]] = Field(default_factory=list)
     fallback: bool = False
     provider_error: str | None = None
-    context_id: str | None = None
     policy_rule: str | None = None
     action_evaluation: dict | None = None
 
 
-# --- from core/run.py ---
+# --- Run and working memory ---
 
 
 class RunIntent(BaseModel):
@@ -61,8 +58,6 @@ class RunIntent(BaseModel):
     boss: str = ""
     priorities: list[str] = Field(default_factory=list)
     hp_reserve: int = 0
-    release_potions: list[str] = Field(default_factory=list)
-    reconsider_when: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
 
 
@@ -80,11 +75,6 @@ class CombatFeedback(BaseModel):
 class RunMemory(BaseModel):
     run_id: str
     game_version: str
-    instance_id: str = Field(default_factory=lambda: uuid4().hex)
-    policy_version: int = 0
-    last_floor: int = 0
-    last_act: int | None = 1
-    last_character: str = ""
     archetype_scores: dict[str, float] = Field(default_factory=dict)
     needs: dict[str, float] = Field(default_factory=dict)
     strengths: list[str] = Field(default_factory=list)
@@ -102,44 +92,19 @@ class RunMemory(BaseModel):
     outcome: str | None = None
 
 
-# --- from core/working.py ---
-
-
 class WorkingMemory(BaseModel):
     current_goal: str = ""
     combat_floor: int | None = None
     combat_turn: int | None = None
     lost_hp_this_turn: bool = False
-
-
-# --- from core/context.py ---
-
-
-class Skill(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-    name: str
-    game_version: str
-    character: str
-    required_hand: tuple[str, ...] = ()
-    required_powers: tuple[str, ...] = ()
-    instructions: tuple[str, ...]
-    confidence: float = Field(ge=0, le=1)
-    confirmed: bool
-    source: str
+    shop_inventory_seen: bool = False
 
 
 @dataclass(frozen=True)
 class MemoryContext:
-    snapshot_id: str
     run: dict
     working: dict
-    skills: tuple[Skill, ...]
     assessment: dict | None = None
-    instance_id: str = ""
-    policy_version: int = 0
-    handoff: dict | None = None
-    experiences: dict | None = None
-    option_comparisons: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,7 +118,7 @@ class AgentContext:
     action_evaluations: tuple[dict, ...] = ()
 
 
-# --- from core/budget.py ---
+# --- Token estimation and budgets ---
 
 
 def encode(value) -> str:
@@ -176,58 +141,16 @@ class ContextOverflow(ValueError):
     pass
 
 
-# --- from core/model.py ---
+# --- Ports and errors ---
 
 
 class DecisionProvider(Protocol):
     async def choose(self, context, legal_ids: set[str]): ...
 
 
-class ReflectionProvider(Protocol):
-    async def reflect(self, evidence: list[dict]) -> list[dict]: ...
-
-
-class BudgetExceeded(RuntimeError):
-    pass
-
-
-class RequestBudget:
-    """Reserve the entire possible request before dispatch; reconcile observed usage."""
-
-    def __init__(self, max_requests: int | None, max_tokens: int | None, parent=None):
-        self.max_requests, self.max_tokens = max_requests, max_tokens
-        self.requests = self.tokens = self.reserved = 0
-        self.parent = parent
-
-    def reserve(self, tokens):
-        if (self.max_requests is not None and self.requests >= self.max_requests) or (
-            self.max_tokens is not None and self.tokens + self.reserved + tokens > self.max_tokens
-        ):
-            raise BudgetExceeded("request_budget_exhausted")
-        if self.parent:
-            self.parent.reserve(tokens)
-        self.requests += 1
-        self.reserved += tokens
-        return tokens
-
-    def settle(self, reservation, tokens):
-        self.reserved -= reservation
-        self.tokens += tokens
-        if self.parent:
-            self.parent.settle(reservation, tokens)
-
-    def report(self):
-        return dict(
-            requests=self.requests,
-            tokens=self.tokens,
-            reserved=self.reserved,
-            max_requests=self.max_requests,
-            max_tokens=self.max_tokens,
-        )
-
-
 class ProviderError(RuntimeError):
-    pass
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -238,9 +161,6 @@ class ModelResponse:
     output_tokens: int
     reasoning_present: bool
     calculations: tuple[dict[str, str], ...] = ()
-
-
-# --- from core/ports.py ---
 
 
 class EnvironmentError(RuntimeError):
@@ -257,12 +177,21 @@ class TransitionPending(EnvironmentError):
 
 class GameEnvironment(Protocol):
     async def observe(self) -> GameState: ...
-    async def legal_actions(self) -> list[Action]: ...
     async def execute(self, action: Action) -> ActionResult: ...
     async def verify(self, before: GameState, action: Action, after: GameState) -> bool: ...
+
+
+@runtime_checkable
+class CardFactSource(Protocol):
+    """Optional environment capability: version handshake plus the static card export."""
+
+    game_version: str
+
+    async def health(self) -> dict: ...
+    async def card_facts(self) -> list[CardFact]: ...
 
 
 class CardCatalog(Protocol):
     generation: int
 
-    def lookup(self, ids: set, version: str): ...
+    def lookup(self, ids: set, version: str) -> list[CardFact]: ...

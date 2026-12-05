@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
-
-# --- from core/enums.py ---
 
 
 class Scene(StrEnum):
@@ -61,9 +58,6 @@ class ActionKind(StrEnum):
     OTHER = "other"
 
 
-# --- from core/actions.py ---
-
-
 class Action(BaseModel):
     """A command bound to a single observed decision, never free-form model params."""
 
@@ -90,9 +84,6 @@ class ActionResult(BaseModel):
     previous_decision_id: str
     next_decision_id: str | None = None
     error: str | None = None
-
-
-# --- from core/state.py ---
 
 
 class Snapshot(BaseModel):
@@ -249,9 +240,6 @@ class GameState(Snapshot):
 GameState.model_rebuild()
 
 
-# --- from core/facts.py ---
-
-
 class CardFact(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     card_id: str
@@ -266,9 +254,6 @@ class CardFact(BaseModel):
 
     def context_view(self):
         return self.model_dump(exclude={"values"}) | {"values": self.values.unpack()}
-
-
-# --- from core/transitions.py ---
 
 
 def verify_transition(before: GameState, action: Action, after: GameState) -> bool:
@@ -290,26 +275,22 @@ def verify_transition(before: GameState, action: Action, after: GameState) -> bo
     )
 
 
-# --- from core/routing.py ---
+def in_combat(state: GameState) -> bool:
+    """True for the combat scene and for card pickers opened from inside a combat."""
+    if state.scene == Scene.COMBAT:
+        return True
+    return state.scene == Scene.CARD_SELECTION and (
+        state.combat is not None or bool(state.scene_facts.unpack().get("in_combat"))
+    )
 
 
 def owner_for(state: GameState) -> str:
     if state.scene == Scene.UNKNOWN:
         raise ValueError("Unsupported scene: unknown")
-    if state.scene == Scene.COMBAT or (
-        state.scene == Scene.CARD_SELECTION and (state.combat or state.scene_facts.unpack().get("in_combat"))
-    ):
+    if in_combat(state):
         return "combat"
     if state.scene == Scene.MAP:
         return "map"
     if state.scene in {Scene.CARD_REWARD, Scene.SHOP, Scene.REST, Scene.CARD_SELECTION}:
         return "run"
     return "event"
-
-
-# --- from core/async_utils.py ---
-
-
-async def resolve(value):
-    """Allow synchronous offline adapters alongside asynchronous production ports."""
-    return await value if inspect.isawaitable(value) else value

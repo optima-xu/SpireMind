@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "spiremind"
 version = "0.2.0"
-description = "Observable multi-agent runtime with evidence-backed learning and bounded asynchronous I/O"
+description = "Local Slay the Spire 2 agent with rule-based combat, model decisions, and a web console"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -53,11 +53,14 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/spiremind"]
+only-include = ["src/spiremind", "web/dist"]
+artifacts = ["/web/dist/**"]
+sources = { "src" = "", "web/dist" = "spiremind/web_dist" }
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/runs/**", "/.uv-cache/**", "/.venv/**", "/.tools/**", "/web/node_modules/**"]
-include = [
+artifacts = ["/web/dist/**"]
+only-include = [
   "src",
   "tests",
   "scripts",
@@ -79,6 +82,10 @@ include = [
   "docs/DEPLOYMENT.md",
   "web/package.json",
   "web/index.html",
+  "web/pnpm-lock.yaml",
+  "web/pnpm-workspace.yaml",
+  "web/tsconfig.json",
+  "web/vite.config.ts",
   "web/src",
   "web/dist",
   "pyproject.toml",

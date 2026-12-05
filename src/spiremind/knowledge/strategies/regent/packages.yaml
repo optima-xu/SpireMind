@@ -10,11 +10,12 @@
   enablers:
   - gather_light
   - glow
-  - astral_pulse
+  - hidden_cache
   payoffs:
   - seven_stars
   - comet
   - decisions_decisions
+  - astral_pulse
   goals:
   - stars
   - survive_and_improve_deck
@@ -42,7 +43,7 @@
   - big_cost
   - survive_and_improve_deck
   hard_rules:
-  - Read live Void Form text and remaining free slots before playing low-cost cards.
+  - Check survival before Void Form ends your turn. Read its live costs and remaining free plays.
   heuristics:
   - Prioritize valuable high effective cost plays when free-play opportunities exist.
   anti_patterns:

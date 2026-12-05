@@ -10,12 +10,18 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { useI18n } from "../i18n";
-import type { DecisionPayload } from "../types";
+import type { CalculationEntry, DecisionPayload } from "../types";
 
 interface DecisionPanelProps {
   decision: DecisionPayload | null;
   combatAssessment?: Record<string, unknown> | null;
   runContext?: Record<string, unknown> | null;
+}
+
+function formatCalculation(entry: CalculationEntry): string {
+  if (typeof entry === "string") return entry;
+  if (entry.error) return entry.expression ? `${entry.expression} → ${entry.error}` : entry.error;
+  return `${entry.expression ?? "?"} = ${entry.result ?? "?"}`;
 }
 
 export function DecisionPanel({
@@ -116,7 +122,7 @@ export function DecisionPanel({
                 <ul className="space-y-1 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5 font-mono text-xs text-sky-200">
                   {decision.calculations.map((calc, i) => (
                     <li key={i} className="break-words">
-                      • {calc}
+                      {formatCalculation(calc)}
                     </li>
                   ))}
                 </ul>
@@ -205,6 +211,8 @@ function SourceBadge({ decision }: { decision: DecisionPayload }) {
 
 function RunContextView({ data }: { data: Record<string, unknown> }) {
   const intent = data.intent as Record<string, unknown> | undefined;
+  const priorities = Array.isArray(intent?.priorities) ? (intent?.priorities as string[]) : [];
+  const hpReserve = typeof intent?.hp_reserve === "number" ? intent.hp_reserve : null;
   const archetypeScores = data.archetype_scores as Record<string, unknown> | undefined;
   const keyDecisions = Array.isArray(data.key_decisions) ? (data.key_decisions as string[]) : [];
   const bossPlan = typeof data.boss_plan === "string" ? data.boss_plan : "";
@@ -218,13 +226,15 @@ function RunContextView({ data }: { data: Record<string, unknown> }) {
           Goal: {currentGoal}
         </div>
       )}
-      {intent && typeof intent.primary === "string" && intent.primary && (
+      {(priorities.length > 0 || hpReserve !== null) && (
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded bg-amber-500/15 px-2 py-0.5 font-medium text-amber-200">
-            {intent.primary}
-          </span>
-          {typeof intent.plan === "string" && intent.plan && (
-            <span className="text-slate-300">{intent.plan}</span>
+          {priorities.map((priority) => (
+            <span key={priority} className="rounded bg-amber-500/15 px-2 py-0.5 font-medium text-amber-200">
+              {priority}
+            </span>
+          ))}
+          {hpReserve !== null && (
+            <span className="text-slate-300">HP reserve {hpReserve}</span>
           )}
         </div>
       )}
