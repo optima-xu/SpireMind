@@ -18,7 +18,6 @@ uv run pytest -q
 
 ```powershell
 uv build
-uv run python scripts/smoke_wheel.py
 ```
 
 ## Pull request 要求

@@ -6,26 +6,26 @@
 [![Python](https://img.shields.io/badge/python-3.11--3.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/code-MIT-green.svg)](LICENSE)
 
-让 AI 在你电脑上打《杀戮尖塔 2》（Slay the Spire 2），并且把每一步怎么算、为什么这么选摊在明面上。
+面向《杀戮尖塔 2》（*Slay the Spire 2*）的本地 AI 决策代理与实时可视化控制台——结合确定性战斗演算与大模型全局规划，实时展示每一步的伤害账本与决策依据。
 
-你可以放手看它从一楼一路往上爬，也可以打到一半把残局丢给它接管，或者随时暂停自己接手。
+你可以让它从一楼自动爬塔，也可以中途接管已有对局、单步推进观察思路，或随时暂停由自己接手操作。
 
-## 它能做什么
+## 核心特性
 
-- **先算清生死，再做长线取舍**：斩杀线、保命所需的格挡、会自杀的扣血牌都先算明白再出手；抓哪张牌、走哪条路线、商店买不买、事件怎么选这类权衡交给大模型决定——不会手里捏着斩杀却空过，也不会残血自爆。
-- **实时看盘，随时抢方向盘**：打开本地浏览器控制台就能看到手牌风险提示、怪物意图、每一步的出牌理由和伤害账本。支持一键开新局、中途接管当前对局、单步试走，随时暂停还给你自己操作。
-- **整局录像逐回合复盘**：每一局都会自动存下完整过程。不论通关还是暴毙，事后都能拖动进度条回看任意一层的场面和当时的判断。
-- **主流模型即填即用，没 Key 也能跑**：内置 DeepSeek、OpenAI 与本地 Ollama 预设，填上 API Key 就能开打；不配模型也可以直接用纯规则模式试跑。
+- **确定性护栏兜底，大模型统筹战术与长线**：每次行动前先对斩杀序列、生存所需格挡与自伤扣血风险做确定性演算，杜绝错失场上斩杀或残血自伤暴毙；当回合存在战术空间（如延迟斩杀以触发回血/永久成长、用手牌格挡省下关键药水）以及面对抓牌、路线、营火、商店与事件时，交由大模型结合角色流派规则、怪物机制与按需算术工具综合权衡。
+- **本地实时控制台，人机随时无缝交接**：通过 `http://127.0.0.1:8765` 实时查看手牌致死风险角标、敌人意图、确定性评估与推理过程。支持 **开新局**、**接管当前对局**、**单步执行**，也可随时点击 **暂停** 切回手动操作。
+- **全流程轨迹记录与逐回合复盘**：每局自动在本地保存完整场面快照、战斗评估、算术校验结果与 Token 消耗。对局结束后可通过方向键（`←` / `→`）逐层、逐步回放当时的牌面与决策原因。
+- **兼容主流接口，无 Key 也可运行**：内置 DeepSeek（默认 `deepseek-v4-flash-1017`）、OpenAI 与本地 Ollama 一键预设，API Key 仅保存在本地 `.env` 并在界面与日志中全程脱敏；未配置模型时也可切换 **仅确定性规则** 模式直接试跑。
 
 ---
 
-## 部署与上手
+## 快速上手
 
-> 当前实机适配 **Windows + Steam 版《杀戮尖塔 2》v0.111.0（标准单人模式）**。需提前安装 [Git](https://git-scm.com/)；使用浏览器控制台还需安装 [Node.js](https://nodejs.org/) 与 `pnpm`。
+> 实机运行面向 **Windows + Steam 版《杀戮尖塔 2》`v0.111.0`（标准单人模式）**。请预先安装 [Git](https://git-scm.com/)；如需构建网页控制台还需安装 [Node.js](https://nodejs.org/)（20+）与 `pnpm`（`uv`、Python 环境与 .NET 9 SDK 若缺失将由脚本自动下载至 `.tools/`）。
 
-### 1. 一键安装
+### 1. 一键初始化
 
-**先关闭《杀戮尖塔 2》**，在 PowerShell 中执行：
+**请先关闭《杀戮尖塔 2》**，然后在 PowerShell 中执行：
 
 ```powershell
 git clone https://github.com/optima-xu/SpireMind.git
@@ -33,35 +33,39 @@ Set-Location SpireMind
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
 ```
 
-脚本会自动配好本地运行环境、构建控制台页面，并把游戏桥接模组 `STS2AIMCP` 安装进你的 Steam 游戏目录。如果游戏不在默认路径，加上 `-GameRoot "D:\SteamLibrary\steamapps\common\Slay the Spire 2"` 即可。
+脚本会自动创建本地运行环境、编译前端静态页面，并将固定版本的桥接模组 `STS2AIMCP` 安装至 Steam 游戏目录。若游戏安装在自定义库路径，可附加 `-GameRoot "D:\SteamLibrary\steamapps\common\Slay the Spire 2"`。
 
-### 2. 启动游戏与控制台
+### 2. 启动与开局
 
 1. 从 Steam 启动《杀戮尖塔 2》，勾选启用 **STS2AIMCP** 模组；
-2. 在项目目录运行：
+2. 在项目根目录执行：
    ```powershell
    .\spiremind.cmd
    ```
 
-浏览器会自动打开 `http://127.0.0.1:8765`：
-1. 进入 **设置与诊断**，选一个模型预设、填入 API Key 并保存；
-2. 点一下 **检测游戏桥接** 和 **测试 LLM API**，确认两边连通；
+浏览器将自动打开 `http://127.0.0.1:8765`：
+1. 进入 **设置与诊断**，选择模型预设、填入 API Key 并点击 **保存配置**；
+2. 依次点击 **检测游戏桥接** 与 **测试 LLM API**，确认两侧连接正常；
 3. 切回 **实时控制台**，点击 **开新局** 或 **接管当前对局**。
 
 ---
 
-## 命令行用法（可选）
+## 命令行参考
 
 | 命令 | 用途 | 示例 |
 | --- | --- | --- |
 | `spiremind ui`（默认） | 启动本地网页控制台 | `.\spiremind.cmd ui --port 8765 --no-browser` |
-| `spiremind play` | 不开网页，直接在终端跑完一局 | `.\spiremind.cmd play --character ironclad --ascension 0 --policy model` |
+| `spiremind play` | 在终端无界面运行完整对局或接管残局 | `.\spiremind.cmd play --character ironclad --ascension 0 --policy model` |
 | `spiremind doctor` | 检查本地配置、游戏桥接与模型连通性 | `.\spiremind.cmd doctor --check-llm` |
 
-不想配置大模型时，可以直接用纯规则模式接管当前对局：
+无需配置大模型，直接使用纯规则模式接管当前对局：
 
 ```powershell
 .\spiremind.cmd play --attach --policy rules
 ```
 
-手动安装、配置文件说明与常见问题排查见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)；内部设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+## 进阶文档
+
+- 手动安装、`config.local.toml` 参数说明、前后端热重载与常见问题排查：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- 模块分层边界、决策闭环与轨迹存储格式：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)

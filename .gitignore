@@ -4,7 +4,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.pytest-tmp-*/
+.pytest-tmp*/
 .ruff_cache/
 .coverage
 htmlcov/
@@ -27,5 +27,12 @@ Thumbs.db
 .idea/
 .vscode/
 docs/handoff-v1.1.txt
+docs/CODEX_HANDOFF.md
+Handoff.md
+scripts/assembly_probe/
+scratch/
+tmp/
+*.local.py
+test_scratch*.py
 web/node_modules/
 web/dist/

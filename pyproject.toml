@@ -58,7 +58,7 @@ artifacts = ["/web/dist/**"]
 sources = { "src" = "", "web/dist" = "spiremind/web_dist" }
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/runs/**", "/.uv-cache/**", "/.venv/**", "/.tools/**", "/web/node_modules/**"]
+exclude = ["/runs/**", "/.uv-cache/**", "/.venv/**", "/.tools/**", "/web/node_modules/**", "/scripts/assembly_probe/**"]
 artifacts = ["/web/dist/**"]
 only-include = [
   "src",

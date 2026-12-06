@@ -6,22 +6,22 @@
 [![Python](https://img.shields.io/badge/python-3.11--3.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/code-MIT-green.svg)](LICENSE)
 
-Let an AI play *Slay the Spire 2* on your machine — with every move, damage calculation, and reason shown live.
+An AI agent and live local cockpit for *Slay the Spire 2* — combining deterministic combat verification with LLM strategy, with every calculation and decision trace visible in real time.
 
-Watch it climb from floor 1 on its own, hand it a run you already started, step one action at a time, or pause whenever you want to take the wheel back.
+Let it climb from Floor 1 on its own, attach it to a run already in progress, step one action at a time, or pause whenever you want to take control back.
 
-## What You Get
+## Highlights
 
-- **Does the math before making a move**: Lethal lines, required block, and fatal HP-cost plays are checked deterministically first; longer-term tradeoffs — card rewards, map routes, shops, and events — go to an LLM. It won't miss lethal on board or kill itself with a blood-cost card.
-- **Watch live or jump in anytime**: The local browser console shows hand risk warnings, enemy intents, step-by-step reasoning, and arithmetic as the run happens. Start a fresh run, attach to an active one, step once, or pause and play yourself.
-- **Full run replay**: Every run is recorded automatically. Scrub through any floor or turn afterward to inspect the exact board state and why each pick or play was made.
-- **Works with your preferred model — or none**: Built-in presets for DeepSeek, OpenAI, and local Ollama. You can also run in rules-only mode without an API key.
+- **Deterministic safety floors, LLM tactical & macro judgment**: Exact combat simulation checks lethal sequences, required survival block, and self-lethal HP costs before every play — so it won't miss lethal on board or kill itself with a blood-cost card. When a turn isn't forced (or when delaying lethal enables healing, permanent scaling, or saving potions via card block), the LLM weighs combat lines alongside card rewards, map routes, campfires, shops, and events with on-demand tool-assisted arithmetic.
+- **Live web cockpit & seamless handoff**: Monitor hand risk badges, enemy intents, damage math, archetype plans, and step-by-step reasoning at `http://127.0.0.1:8765`. Start a fresh run, attach mid-run, advance via **Step Once**, or hit **Pause** to play turns yourself.
+- **Turn-by-turn run replay**: Every run is recorded locally with full board states, combat assessments, arithmetic checks, and token usage. Scrub through any floor or turn afterward (`←` / `→`) to inspect why each play or pick was made.
+- **Bring any OpenAI-compatible model — or none**: One-click presets for DeepSeek (`deepseek-v4-flash-1017`), OpenAI, and local Ollama, with API keys stored locally in `.env` and redacted everywhere else. You can also run in **Rules Only** mode without an API key.
 
 ---
 
-## Getting Started
+## Quick Start
 
-> Live play targets **Windows + Steam *Slay the Spire 2* v0.111.0 (standard single-player)**. Install [Git](https://git-scm.com/) beforehand, plus [Node.js](https://nodejs.org/) and `pnpm` if you want the browser console.
+> Live play targets **Windows + Steam *Slay the Spire 2* `v0.111.0` (standard single-player)**. Install [Git](https://git-scm.com/) beforehand, plus [Node.js](https://nodejs.org/) (20+) and `pnpm` to build the browser console (`uv`, Python, and the .NET 9 SDK are bootstrapped automatically into `.tools/` if missing).
 
 ### 1. One-Command Setup
 
@@ -33,35 +33,39 @@ Set-Location SpireMind
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1
 ```
 
-This sets up the local runtime, builds the browser console, and installs the pinned `STS2AIMCP` bridge mod into your Steam game folder. If Steam is in a custom location, pass `-GameRoot "D:\SteamLibrary\steamapps\common\Slay the Spire 2"`.
+This prepares the Python runtime, builds the web console, and installs the pinned `STS2AIMCP` bridge mod into your Steam game directory. If your Steam library is in a custom path, pass `-GameRoot "D:\SteamLibrary\steamapps\common\Slay the Spire 2"`.
 
 ### 2. Launch & Play
 
-1. Start *Slay the Spire 2* from Steam with **STS2AIMCP** enabled.
-2. Run:
+1. Launch *Slay the Spire 2* from Steam with the **STS2AIMCP** mod enabled.
+2. Start SpireMind from the project root:
    ```powershell
    .\spiremind.cmd
    ```
 
 Your browser will open `http://127.0.0.1:8765`:
-1. Open **Settings & Doctor**, pick a model preset, enter your API key, and click **Save Settings**;
-2. Click **Test Game Bridge** and **Test LLM API** to confirm both are green;
+1. Open **Settings & Doctor**, select a model preset, enter your API key, and click **Save Settings**.
+2. Click **Test Game Bridge** and **Test LLM API** to verify both connections are healthy.
 3. Switch to **Cockpit** and click **Start New Run** or **Attach Run**.
 
 ---
 
-## CLI Commands (Optional)
+## CLI Reference
 
 | Command | Purpose | Example |
 | --- | --- | --- |
-| `spiremind ui` (default) | Launch the local browser console | `.\spiremind.cmd ui --port 8765 --no-browser` |
-| `spiremind play` | Play a full run in the terminal | `.\spiremind.cmd play --character ironclad --ascension 0 --policy model` |
-| `spiremind doctor` | Check config, game bridge, and model connectivity | `.\spiremind.cmd doctor --check-llm` |
+| `spiremind ui` *(default)* | Launch the local web cockpit | `.\spiremind.cmd ui --port 8765 --no-browser` |
+| `spiremind play` | Run a full or attached session headlessly in the terminal | `.\spiremind.cmd play --character ironclad --ascension 0 --policy model` |
+| `spiremind doctor` | Verify config, game bridge, and optional LLM connectivity | `.\spiremind.cmd doctor --check-llm` |
 
-To try a run with zero model calls:
+To attach to an active run using deterministic rules only (zero LLM calls):
 
 ```powershell
 .\spiremind.cmd play --attach --policy rules
 ```
 
-For manual setup, configuration details, and troubleshooting, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). For internal design notes, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+## Documentation
+
+- Manual installation, `config.local.toml` reference, development hot-reload, and troubleshooting: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- Module boundaries, decision loop, and trace format: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
