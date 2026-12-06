@@ -1870,3 +1870,365 @@ def test_action_evaluations_use_live_owner_previews_without_readding_bonuses(
     facts = next(row for row in action_evaluations(state, assess(state)) if row["action_id"] == action.id)
     assert facts["forecast"][field] == value
     assert (facts["revision"], facts["decision_id"]) == (state.revision, state.decision_id)
+
+
+async def test_lethal_plan_prefers_higher_ending_hp_and_defers_to_model_for_self_repair():
+    from spiremind.agent.prompt import ContextCompiler
+    from spiremind.domain.decision import ModelChoice, ModelResponse
+    from spiremind.knowledge.loader import StrategyLibrary
+
+    heal = Card(
+        id="bandage_skill",
+        ref="card:heal",
+        type="skill",
+        cost=1,
+        text="Heal 10 HP.",
+        values=PublicFacts.of({"Heal": 10}),
+    )
+    strike = Card(
+        id="strike_ironclad",
+        ref="card:strike",
+        type="attack",
+        cost=1,
+        text="Deal 6 damage.",
+        values=PublicFacts.of({"Damage": 6}),
+    )
+    enemy = Enemy(
+        id="slime", ref="enemy:0", hp=6, max_hp=20, intents=(Intent(type="Attack", damage=4, hits=1),)
+    )
+    state = GameState(
+        scene=Scene.COMBAT,
+        run=RunState(id="r", character="ironclad", hp=20, max_hp=80),
+        combat=CombatState(energy=2, turn=1, hand=(heal, strike), enemies=(enemy,)),
+        legal_actions=(
+            Action(id="play:heal", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="card:heal"),
+            Action(
+                id="play:strike",
+                decision_id="d",
+                kind=ActionKind.PLAY_CARD,
+                card_id="card:strike",
+                target_id="enemy:0",
+            ),
+            Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    facts = assess(state)
+    assert facts["verified_lethal_plan"] == ["play:heal", "play:strike"]
+
+    self_repair = Card(
+        id="self_repair",
+        ref="card:repair",
+        type="power",
+        cost=1,
+        text="At the end of combat, heal 7 HP.",
+    )
+    repair_state = state.model_copy(
+        update={
+            "combat": state.combat.model_copy(update={"hand": (self_repair, strike)}),
+            "legal_actions": (
+                Action(id="play:repair", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="card:repair"),
+                state.legal_actions[1],
+                state.legal_actions[2],
+            ),
+        }
+    )
+
+    class PickAction:
+        def __init__(self, chosen_id: str):
+            self.chosen_id = chosen_id
+
+        async def choose(self, _ctx, legal_ids):
+            assert self.chosen_id in legal_ids
+            return ModelResponse(
+                ModelChoice(action_id=self.chosen_id, reason="heal first", confidence=0.9), "m", 10, 5, False
+            )
+
+    compiler = ContextCompiler(StrategyLibrary())
+    model_decision = await CombatStrategy(compiler, PickAction("play:repair")).decide(repair_state, None)
+    assert model_decision.action.id == "play:repair"
+    assert model_decision.policy_rule is None
+
+    rules_decision = await CombatStrategy(None, None).decide(repair_state, None)
+    assert rules_decision.action.id == "play:strike"
+    assert rules_decision.policy_rule == "take_verified_lethal"
+
+
+async def test_model_mode_does_not_force_weak_potion_when_shrug_it_off_covers_lethal():
+    from spiremind.agent.prompt import ContextCompiler
+    from spiremind.domain.decision import ModelChoice, ModelResponse
+    from spiremind.knowledge.loader import StrategyLibrary
+
+    shrug = Card(
+        id="shrug_it_off",
+        ref="card:shrug",
+        type="skill",
+        cost=1,
+        text="Gain 8 Block. Draw 1 card.",
+        values=PublicFacts.of({"Block": 8, "Cards": 1}),
+    )
+    defend = Card(
+        id="defend_ironclad",
+        ref="card:defend",
+        type="skill",
+        cost=1,
+        text="Gain 5 Block.",
+        values=PublicFacts.of({"Block": 5}),
+    )
+    enemy = Enemy(
+        id="slime", ref="enemy:0", hp=30, max_hp=30, intents=(Intent(type="Attack", damage=12, hits=1),)
+    )
+    state = GameState(
+        scene=Scene.COMBAT,
+        run=RunState(id="r", character="ironclad", hp=5, max_hp=80),
+        combat=CombatState(energy=1, turn=1, hand=(shrug, defend), enemies=(enemy,)),
+        legal_actions=(
+            Action(id="play:shrug", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="card:shrug"),
+            Action(id="play:defend", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="card:defend"),
+            Action(
+                id="use:weak",
+                decision_id="d",
+                kind=ActionKind.USE_POTION,
+                item_id="weak_potion",
+                target_id="enemy:0",
+                option_id="0",
+            ),
+            Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+
+    class PickShrug:
+        async def choose(self, _ctx, legal_ids):
+            assert "play:shrug" in legal_ids
+            return ModelResponse(
+                ModelChoice(action_id="play:shrug", reason="block without potion", confidence=0.95),
+                "m",
+                10,
+                5,
+                False,
+            )
+
+    model_decision = await CombatStrategy(ContextCompiler(StrategyLibrary()), PickShrug()).decide(state, None)
+    assert model_decision.action.id == "play:shrug"
+    assert model_decision.policy_rule is None
+
+    rules_decision = await CombatStrategy(None, None).decide(state, None)
+    assert rules_decision.policy_rule == "follow_visible_survival_plan"
+    assert rules_decision.action.id == "play:defend"
+
+
+def test_boss_heavy_hit_does_not_waste_weak_potion_when_hand_blocks_hit():
+    defend_a = Card(id="defend_ironclad", ref="c1", type="skill", cost=1, values=PublicFacts.of({"Block": 8}))
+    defend_b = Card(id="defend_ironclad", ref="c2", type="skill", cost=1, values=PublicFacts.of({"Block": 8}))
+    boss = Enemy(
+        id="vantom",
+        ref="enemy:0",
+        name="Vantom",
+        hp=150,
+        max_hp=200,
+        intents=(Intent(type="Attack", damage=20, hits=1),),
+    )
+    state = GameState(
+        scene=Scene.COMBAT,
+        run=RunState(id="r", character="ironclad", floor=17, hp=70, max_hp=80, boss="Vantom"),
+        combat=CombatState(energy=2, turn=1, hand=(defend_a, defend_b), enemies=(boss,)),
+        legal_actions=(
+            Action(id="play:c1", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="c1"),
+            Action(id="play:c2", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="c2"),
+            Action(
+                id="use:weak",
+                decision_id="d",
+                kind=ActionKind.USE_POTION,
+                item_id="weak_potion",
+                target_id="enemy:0",
+                option_id="0",
+            ),
+            Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    assert forced_survival_action(state, assess(state)) is None
+
+    zero_energy = state.model_copy(
+        update={
+            "combat": state.combat.model_copy(update={"energy": 0}),
+            "legal_actions": state.legal_actions[2:],
+        }
+    )
+    assert forced_survival_action(zero_energy, assess(zero_energy)) == (
+        zero_energy.legal_actions[0],
+        "use_defensive_potion_for_current_threat",
+    )
+
+
+async def test_exhaust_picker_prioritizes_harmful_curse_over_ethereal_dazed_and_defers_when_safe():
+    from spiremind.agent.prompt import ContextCompiler
+    from spiremind.domain.decision import ModelChoice, ModelResponse
+    from spiremind.domain.state import Choice
+    from spiremind.knowledge.loader import StrategyLibrary
+
+    dazed = Card(id="dazed", ref="c:dazed", type="status", cost=-1, keywords=("Ethereal", "Unplayable"))
+    regret = Card(id="regret", ref="c:regret", type="curse", cost=-1, keywords=("Unplayable",))
+    strike = Card(id="strike_ironclad", ref="c:strike", type="attack", cost=1, text="Deal 6 damage.")
+    picker = GameState(
+        scene=Scene.CARD_SELECTION,
+        run=RunState(id="r", character="ironclad", hp=30, max_hp=80),
+        choices=(Choice(id="0", label="Dazed", card=dazed), Choice(id="1", label="Regret", card=regret)),
+        legal_actions=(
+            Action(id="sel:dazed", decision_id="d", kind=ActionKind.SELECT_CARD, card_id="c:dazed"),
+            Action(id="sel:regret", decision_id="d", kind=ActionKind.SELECT_CARD, card_id="c:regret"),
+        ),
+        scene_facts=PublicFacts.of(
+            {"in_combat": True, "operation": "exhaust", "combat_summary": {"incoming_damage": 15, "block": 0}}
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    urgent = await CombatStrategy(None, None).decide(picker, None)
+    assert urgent.action.id == "sel:regret"
+    assert urgent.policy_rule == "exhaust_unplayable_card"
+
+    safe_picker = picker.model_copy(
+        update={
+            "choices": (
+                Choice(id="0", label="Dazed", card=dazed),
+                Choice(id="1", label="Strike", card=strike),
+            ),
+            "legal_actions": (
+                Action(id="sel:dazed", decision_id="d", kind=ActionKind.SELECT_CARD, card_id="c:dazed"),
+                Action(id="sel:strike", decision_id="d", kind=ActionKind.SELECT_CARD, card_id="c:strike"),
+            ),
+            "scene_facts": PublicFacts.of(
+                {
+                    "in_combat": True,
+                    "operation": "exhaust",
+                    "combat_summary": {"incoming_damage": 0, "block": 0},
+                }
+            ),
+        }
+    )
+
+    class PickStrike:
+        async def choose(self, _ctx, legal_ids):
+            assert "sel:strike" in legal_ids
+            return ModelResponse(
+                ModelChoice(action_id="sel:strike", reason="thin deck", confidence=0.9), "m", 10, 5, False
+            )
+
+    model_pick = await CombatStrategy(ContextCompiler(StrategyLibrary()), PickStrike()).decide(
+        safe_picker, None
+    )
+    assert model_pick.action.id == "sel:strike"
+    assert model_pick.policy_rule is None
+
+    rules_pick = await CombatStrategy(None, None).decide(safe_picker, None)
+    assert rules_pick.action.id == "sel:dazed"
+
+    unknown_attack_enemy = Enemy(
+        id="mystery",
+        ref="e0",
+        hp=30,
+        max_hp=30,
+        intents=(Intent(type="Attack", damage=None, hits=1),),
+    )
+    unknown_picker = safe_picker.model_copy(
+        update={
+            "combat": CombatState(enemies=(unknown_attack_enemy,)),
+            "scene_facts": PublicFacts.of({"in_combat": True, "operation": "exhaust"}),
+        }
+    )
+    guarded_unknown = await CombatStrategy(ContextCompiler(StrategyLibrary()), PickStrike()).decide(
+        unknown_picker, None
+    )
+    assert guarded_unknown.action.id == "sel:dazed"
+    assert guarded_unknown.policy_rule == "exhaust_unplayable_card"
+
+
+async def test_feed_and_exact_zero_hp_boundary_in_combat_strategy_and_view():
+    from spiremind.agent.policies import assessment_view
+    from spiremind.agent.prompt import ContextCompiler
+    from spiremind.domain.decision import ModelChoice, ModelResponse
+    from spiremind.knowledge.loader import StrategyLibrary
+
+    feed = Card(
+        id="feed",
+        ref="c:feed",
+        type="attack",
+        cost=1,
+        text="Deal 10 damage. If Fatal, raise your Max HP by 3.",
+        values=PublicFacts.of({"Damage": 10}),
+    )
+    strike = Card(
+        id="strike_ironclad",
+        ref="c:strike",
+        type="attack",
+        cost=1,
+        text="Deal 6 damage.",
+        values=PublicFacts.of({"Damage": 6}),
+    )
+    enemy = Enemy(id="slime", ref="e0", hp=6, max_hp=20, intents=(Intent(type="Attack", damage=4, hits=1),))
+    feed_state = GameState(
+        scene=Scene.COMBAT,
+        run=RunState(id="r", character="ironclad", hp=40, max_hp=80),
+        combat=CombatState(energy=1, turn=1, hand=(feed, strike), enemies=(enemy,)),
+        legal_actions=(
+            Action(
+                id="play:strike",
+                decision_id="d",
+                kind=ActionKind.PLAY_CARD,
+                card_id="c:strike",
+                target_id="e0",
+            ),
+            Action(
+                id="play:feed", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="c:feed", target_id="e0"
+            ),
+            Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+
+    class PickFeed:
+        async def choose(self, _ctx, legal_ids):
+            assert "play:feed" in legal_ids
+            return ModelResponse(
+                ModelChoice(action_id="play:feed", reason="gain max hp", confidence=0.95), "m", 10, 5, False
+            )
+
+    feed_decision = await CombatStrategy(ContextCompiler(StrategyLibrary()), PickFeed()).decide(
+        feed_state, None
+    )
+    assert feed_decision.action.id == "play:feed"
+    assert feed_decision.policy_rule is None
+
+    defend = Card(
+        id="defend_ironclad", ref="c:def", type="skill", cost=1, values=PublicFacts.of({"Block": 5})
+    )
+    lethal_enemy = Enemy(
+        id="slime", ref="e0", hp=30, max_hp=30, intents=(Intent(type="Attack", damage=15, hits=1),)
+    )
+    zero_hp_state = GameState(
+        scene=Scene.COMBAT,
+        run=RunState(id="r", character="ironclad", hp=10, max_hp=80),
+        combat=CombatState(energy=1, turn=1, hand=(defend,), enemies=(lethal_enemy,)),
+        legal_actions=(
+            Action(id="play:def", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="c:def"),
+            Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    view = assessment_view(assess(zero_hp_state), {"play:def", "end"})
+    eval_def = next(row for row in view["evaluated_actions"] if row["action_id"] == "play:def")
+    assert eval_def["hp_after_intents"] == 0
+    assert "incoming_damage_after_status" not in eval_def

@@ -100,3 +100,40 @@ async def test_context_reserves_space_for_all_current_enemy_types(states, tmp_pa
     assert [row["id"] for row in payload["L4_enemy_knowledge"]] == list(ids)
     assert all(len(row["traits"]) <= 3 and len(row["strategy"]) <= 2 for row in payload["L4_enemy_knowledge"])
     db.close()
+
+
+async def test_real_live_combats_retain_archetype_rules_and_run_strategy():
+    from pathlib import Path
+
+    from spiremind.agent.deck import DeckAnalyzer
+    from spiremind.agent.policies import CombatStrategy, DecisionFrame
+    from spiremind.agent.tracker import RunTracker
+    from spiremind.domain.decision import CombatFeedback
+    from spiremind.domain.state import Card, GameState
+
+    rows = json.loads((Path(__file__).parent / "fixtures/v0.111.0-live-robustness.json").read_text("utf-8"))
+    library = StrategyLibrary()
+    analyzer = DeckAnalyzer(library)
+    compiler = ContextCompiler(library, None, ContextBudget(4000, 16000), EnemyKnowledge())
+    strategy = CombatStrategy(compiler, None)
+
+    for item in rows:
+        tracker = RunTracker()
+        state = GameState.model_validate(item["state"])
+        deck = state.run.deck + (Card(id="inflame", count=2), Card(id="twin_strike", count=2))
+        state = state.model_copy(
+            update={"run": state.run.model_copy(update={"deck": deck, "boss": "Vantom"})}
+        )
+        run_mem = tracker.ensure_run(state)
+        run_mem.boss_plan = "Scale Strength before Boss phase 2 and preserve Weak Potion for heavy hit."
+        run_mem.combat_feedback = [
+            CombatFeedback(act=state.run.act, floor=f, hp_lost=5, observed_actions=6, ended=True)
+            for f in range(1, 6)
+        ]
+        tracker.ensure_analysis(state, analyzer)
+        memory = await tracker.context_for(state, "combat")
+        frame = DecisionFrame.prepare(state, memory)
+        task = strategy.task_for(frame.policy_state, frame.memory, frame.memory.assessment)
+        ctx = await compiler.build(frame.policy_state, "combat", frame.memory, task)
+        assert ctx.dropped_layers == (), item["case"]
+        assert "ironclad_strength" in ctx.packages, item["case"]

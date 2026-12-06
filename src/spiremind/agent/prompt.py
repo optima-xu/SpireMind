@@ -125,7 +125,10 @@ class ContextCompiler:
             return (payload | {name: admitted} if admitted else payload), True
         return payload, True
 
-    async def build(self, state: GameState, agent: str, memory: MemoryContext, task: str) -> AgentContext:
+    async def build(
+        self, state: GameState, agent: str, memory: MemoryContext | None, task: str
+    ) -> AgentContext:
+        memory = memory or MemoryContext(run={}, working={})
         view = state_view(state, agent)
         enemy_guidance = (
             self.enemies.context_for(state.combat.enemies, state.game_version)
@@ -149,7 +152,7 @@ class ContextCompiler:
         core_size = estimate_tokens(SYSTEM) + (payload_bytes + 2) // 3
         if core_size > self.budget.maximum:
             raise ContextOverflow(f"Required visible facts/actions exceed maximum: {core_size}")
-        optional_reserve = max(600, estimate_tokens(enemy_guidance) + 100 if enemy_guidance else 0)
+        optional_reserve = (estimate_tokens(enemy_guidance) if enemy_guidance else 0) + 600
         limit = min(self.budget.maximum, max(self.budget.target, core_size + optional_reserve))
         selected = self.library.retrieve_detailed(state, agent)
         # Resolved runtime text includes upgrades and temporary modifications.

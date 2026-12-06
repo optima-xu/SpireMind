@@ -29,8 +29,8 @@ ANALYSIS_FIELDS = (
 )
 
 # Run-memory fields exposed to each decision owner's prompt.
-_VIEWS = {
-    "combat": ("needs", "archetype_scores", "boss_plan", "potion_policy", "derived_metrics"),
+VIEWS = {
+    "combat": ("archetype_scores", "boss_plan", "potion_policy", "derived_metrics", "intent"),
     "run": (
         "needs",
         "strengths",
@@ -44,6 +44,8 @@ _VIEWS = {
         "elite_readiness",
         "derived_metrics",
         "key_decisions",
+        "intent",
+        "combat_feedback",
     ),
     "map": (
         "needs",
@@ -53,10 +55,21 @@ _VIEWS = {
         "route_preferences",
         "route_horizon",
         "elite_readiness",
+        "intent",
+        "combat_feedback",
     ),
-    "event": ("needs", "potion_policy", "gold_policy", "weaknesses"),
+    "event": (
+        "needs",
+        "weaknesses",
+        "archetype_scores",
+        "boss_plan",
+        "potion_policy",
+        "gold_policy",
+        "route_horizon",
+        "intent",
+        "combat_feedback",
+    ),
 }
-VIEWS = {agent: (*fields, "intent", "combat_feedback") for agent, fields in _VIEWS.items()}
 
 RUN_STRATEGY_SCENES = {Scene.CARD_REWARD, Scene.SHOP, Scene.REST, Scene.MAP}
 UPDATE_LIMITS = {
@@ -167,8 +180,8 @@ class RunTracker:
     def _select(self, state: GameState, agent: str) -> None:
         """Switch the working-memory scope for ``agent``; run memory is synced first."""
         self._sync_run(state)
-        if agent == "combat":
-            task = f"combat:{state.run.act}:{state.run.floor}"
+        if agent in {"combat", "run"}:
+            task = f"{agent}:{state.run.act}:{state.run.floor}"
         elif agent == "map":
             task = f"map:{state.run.act}"
         else:
@@ -264,8 +277,11 @@ class RunTracker:
             "route_preferences": "map",
         }
         persistent_changes = 0
+        allowed_strategy_scene = state.scene in RUN_STRATEGY_SCENES or (
+            state.scene == Scene.CARD_SELECTION and not in_combat(state)
+        )
         for key, raw_value in proposed.items():
-            if key != "current_goal" and state.scene not in RUN_STRATEGY_SCENES:
+            if key != "current_goal" and not allowed_strategy_scene:
                 rejected[key] = "scene_not_run_or_map_strategy"
                 continue
             if key in owners and owners[key] != producer:

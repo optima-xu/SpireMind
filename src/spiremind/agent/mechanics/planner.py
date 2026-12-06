@@ -286,8 +286,8 @@ def visible_offense_plan(state, *, lost_hp_this_turn=False, transition_limit=MAX
 
     def lethal_key(node):
         return (
-            len(node["plan"]),
             -hp_after_intents(node),
+            len(node["plan"]),
             node["cost"],
             -node["damage"],
             node["plan"],
@@ -310,6 +310,8 @@ def visible_offense_plan(state, *, lost_hp_this_turn=False, transition_limit=MAX
             and (best_control is None or lethal_key(node) < lethal_key(best_control))
         ):
             best_control = node
+        if node["damage"] >= enemy.hp:
+            continue
         for row in candidates:
             if row["resource_key"] in node["used"]:
                 continue
@@ -1141,11 +1143,11 @@ def _assess(state, *, lost_hp_this_turn=False):
     return result
 
 
-def forced_combat_selection_action(state):
+def forced_combat_selection_action(state, *, allow_ethereal_skip=False):
     """Handle an unambiguous in-combat exhaust picker without asking the LLM.
 
     Selecting a card here applies the picker operation; it does not play the card.
-    Prefer a visible unplayable Status/Curse so useful hand actions stay available.
+    Prefer harmful held curses, then permanent curses/statuses, then ethereal statuses.
     """
     if state.scene != Scene.CARD_SELECTION or not in_combat(state):
         return None
@@ -1162,10 +1164,65 @@ def forced_combat_selection_action(state):
             continue
         keywords = {x.lower() for x in card.keywords}
         if "unplayable" in keywords or card.unplayable_reason == "unplayable":
-            ranked.append((card.type == "status", action))
+            card_type = card.type.lower()
+            priority = (
+                card.id in UNMODELED_HAND_EFFECTS,
+                "ethereal" not in keywords,
+                card_type == "curse",
+                card_type == "status",
+            )
+            ranked.append((priority, "ethereal" in keywords, action))
     if not ranked:
         return None
-    return max(ranked, key=lambda row: row[0])[1], "exhaust_unplayable_card"
+    _, is_ethereal, chosen = max(ranked, key=lambda row: row[0])
+    if allow_ethereal_skip and is_ethereal:
+        summary = facts.get("combat_summary") if isinstance(facts.get("combat_summary"), dict) else {}
+        incoming = numeric(summary.get("incoming_damage"))
+        if incoming is None and state.combat:
+            unknown_attack = any(
+                "attack" in intent.type.lower() and intent.damage is None and intent.total_damage is None
+                for enemy in state.combat.enemies
+                if enemy.alive
+                for intent in enemy.intents
+            )
+            if not unknown_attack:
+                incoming = float(sum(incoming_from(e) for e in state.combat.enemies))
+        block = numeric(summary.get("block"))
+        if block is None and state.combat:
+            block = float(state.combat.block + end_turn_block(state))
+        if incoming is not None and incoming <= (block or 0):
+            return None
+    return chosen, "exhaust_unplayable_card"
+
+
+def _reachable_clean_block(state, rows) -> int:
+    combat = state.combat
+    if not combat or combat.energy < 0:
+        return 0
+    by_card: dict[str, tuple[int, int]] = {}
+    for row in rows:
+        cost, block = row.get("cost"), row.get("block_gain", 0)
+        if (
+            block > 0
+            and row.get("status_effect_known")
+            and not row.get("hp_loss")
+            and not row.get("tainted_gain")
+            and isinstance(cost, int)
+            and 0 <= cost <= combat.energy
+        ):
+            key = row.get("resource_key", row["action_id"])
+            prev = by_card.get(key)
+            if prev is None or (block, -cost) > (prev[1], -prev[0]):
+                by_card[key] = (cost, block)
+    cap = remaining_card_plays(state)
+    dp: dict[tuple[int, int], int] = {(0, 0): 0}
+    for cost, block in by_card.values():
+        for (plays, spent), gained in list(dp.items()):
+            if spent + cost <= combat.energy and (cap is None or plays + 1 <= cap):
+                nxt = (plays + 1, spent + cost)
+                if gained + block > dp.get(nxt, -1):
+                    dp[nxt] = gained + block
+    return max(dp.values(), default=0)
 
 
 def forced_survival_action(state, facts, potion_fraction=0.20):
@@ -1217,9 +1274,8 @@ def forced_survival_action(state, facts, potion_fraction=0.20):
             else:
                 rule = "avoid_visible_lethal_with_block"
             return by_id[plan[0]], rule
-    heavy_boss_hit = (
-        facts["in_boss_fight"] and facts["unblocked_attack_damage"] >= state.run.max_hp * potion_fraction
-    )
+    net_boss_unblocked = max(0, facts["unblocked_attack_damage"] - _reachable_clean_block(state, rows))
+    heavy_boss_hit = facts["in_boss_fight"] and net_boss_unblocked >= state.run.max_hp * potion_fraction
     if danger or heavy_boss_hit:
         potions = [
             r

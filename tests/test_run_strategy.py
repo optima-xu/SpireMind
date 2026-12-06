@@ -115,3 +115,78 @@ def test_bash_and_void_do_not_fill_scaling_or_energy_needs() -> None:
     assert analysis["needs"]["scaling"] == 1
     assert analysis["needs"]["energy"] == 1
     assert analysis["elite_readiness"] == 0.25
+
+
+async def test_campfire_smith_goal_and_boss_plan_persist_across_card_selection() -> None:
+    from spiremind.agent.tracker import RunTracker
+    from spiremind.domain.decision import StrategyUpdate
+    from spiremind.domain.state import CombatState
+
+    tracker = RunTracker()
+    rest = GameState(
+        scene=Scene.REST,
+        run=RunState(id="r1", act=1, floor=6, hp=60, max_hp=80, boss="Guardian"),
+        legal_actions=(Action(id="rest:smith", decision_id="d1", kind=ActionKind.UPGRADE_CARD),),
+        revision=1,
+        decision_id="d1",
+        game_version="v0.111.0",
+    )
+    select = GameState(
+        scene=Scene.CARD_SELECTION,
+        run=RunState(id="r1", act=1, floor=6, hp=60, max_hp=80, boss="Guardian"),
+        legal_actions=(
+            Action(id="sel:0", decision_id="d2", kind=ActionKind.SELECT_CARD, card_id="CARD.INFLAME"),
+        ),
+        revision=2,
+        decision_id="d2",
+        game_version="v0.111.0",
+    )
+    tracker.update(rest, rest.legal_actions[0], select, StrategyUpdate(current_goal="Upgrade Inflame"))
+    ctx = await tracker.context_for(select, "run")
+    assert ctx.working["current_goal"] == "Upgrade Inflame"
+
+    after = select.model_copy(update={"scene": Scene.MAP, "decision_id": "d3", "revision": 3})
+    audit = tracker.update(
+        select, select.legal_actions[0], after, StrategyUpdate(boss_plan="Scale with upgraded Inflame")
+    )
+    assert audit is not None and audit["applied"] == {"boss_plan": "Scale with upgraded Inflame"}
+
+    combat_select = select.model_copy(update={"combat": CombatState()})
+    rejected = tracker.update(
+        combat_select,
+        combat_select.legal_actions[0],
+        after,
+        StrategyUpdate(boss_plan="Mutate from mid-combat picker"),
+        producer="run",
+    )
+    assert rejected is not None and "boss_plan" in rejected["rejected"]
+
+
+def test_scene_relevance_matches_unnormalized_action_card_ids_and_combat_picker_choices() -> None:
+    from spiremind.domain.state import Choice, CombatState
+
+    library = StrategyLibrary()
+    pkg = next(p for p in library.packages if p.id == "silent_discard")
+    picker = GameState(
+        scene=Scene.CARD_SELECTION,
+        run=RunState(id="r", character="silent"),
+        combat=CombatState(hand=()),
+        choices=(Choice(id="0", label="Tools", card=Card(id="tools_of_the_trade", ref="c0")),),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    assert library._scene_relevance(picker, pkg) == 1.0
+
+    upgrade = GameState(
+        scene=Scene.CARD_SELECTION,
+        run=RunState(id="r", character="ironclad"),
+        legal_actions=(
+            Action(id="sel:0", decision_id="d", kind=ActionKind.SELECT_CARD, card_id="CARD.DEMON_FORM"),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    strength_pkg = next(p for p in library.packages if p.id == "ironclad_strength")
+    assert library._scene_relevance(upgrade, strength_pkg) == 1.0

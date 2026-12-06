@@ -68,10 +68,10 @@ deepseek_api_key=your_key_here
 ```toml
 [model]
 base_url = "https://api.deepseek.com"
-model = "deepseek-flash"
+model = "deepseek-v4-flash-1017"
 api_key_env = "deepseek_api_key"
 json_mode = true
-calculator_mode = "required"
+calculator_mode = "auto"
 temperature = 0.2
 max_tokens = 4096
 

@@ -1,10 +1,10 @@
 # DeepSeek OpenAI-compatible endpoint. Credentials stay in the environment.
 [model]
 base_url = "https://api.deepseek.com"
-model = "deepseek-flash"
+model = "deepseek-v4-flash-1017"
 api_key_env = "deepseek_api_key"
 json_mode = true
-calculator_mode = "required"
+calculator_mode = "auto"
 require_exact_model = false
 temperature = 0.2
 timeout_seconds = 60

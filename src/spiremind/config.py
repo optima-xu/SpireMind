@@ -21,7 +21,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
         "label": "DeepSeek",
         "base_url": "https://api.deepseek.com",
-        "model": "deepseek-chat",
+        "model": "deepseek-v4-flash-1017",
         "api_key_env": "DEEPSEEK_API_KEY",
         "json_mode": True,
         "calculator_mode": "auto",
@@ -124,10 +124,6 @@ class Config(BaseModel):
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
-
-    @classmethod
-    def load(cls, path: Path | None = None, *, env_path: Path | None = None) -> Config:
-        return load_config(path, env_path=env_path)
 
 
 def _strip_inline_comment(raw: str) -> str:

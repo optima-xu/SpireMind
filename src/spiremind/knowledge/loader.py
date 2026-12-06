@@ -99,13 +99,22 @@ class StrategyLibrary:
         return sorted(result, key=lambda pair: (-pair[0], pair[1].id))
 
     @staticmethod
-    def _scene_relevance(state: GameState, package: StrategyPackage) -> float:
+    def _norm_card_id(value: str) -> str:
+        cleaned = value.lower().replace(" ", "_").removeprefix("card.").removeprefix("card:")
+        return cleaned.split(":", 1)[0]
+
+    @classmethod
+    def _scene_relevance(cls, state: GameState, package: StrategyPackage) -> float:
         """Score only the cards visible at this decision, separately from deck fit."""
+        visible = {choice.card.id for choice in state.choices if choice.card}
         if state.combat:
-            visible = {card.id for card in state.combat.hand}
+            visible.update(card.id for card in state.combat.hand)
         else:
-            visible = {choice.card.id for choice in state.choices if choice.card}
-            visible.update(action.card_id for action in state.legal_actions if action.card_id)
+            known_cards = (*state.run.deck, *(choice.card for choice in state.choices if choice.card))
+            by_ref = {card.ref: card.id for card in known_cards if card.ref}
+            for action in state.legal_actions:
+                if action.card_id:
+                    visible.add(by_ref.get(action.card_id) or cls._norm_card_id(action.card_id))
         if visible & set(package.strong_signals):
             return 1.0
         if visible & set(package.payoffs):
@@ -225,15 +234,6 @@ class EnemyKnowledge:
 
     def get(self, enemy_id: str) -> EnemyFact | None:
         return self._by_id.get(enemy_id)
-
-    def metadata(self) -> dict:
-        return {
-            "schema_version": self.catalog.schema_version,
-            "game_version": self.catalog.game_version,
-            "source_version": self.catalog.source_version,
-            "enemy_count": self.catalog.enemy_count,
-            "content_sha256": self.catalog.source.get("content_sha256", ""),
-        }
 
 
 class CardDB:

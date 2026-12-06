@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 
-from spiremind.agent.mechanics.effects import end_turn_block, free_rage_action, incoming_from
+from spiremind.agent.mechanics.effects import (
+    end_turn_block,
+    facts_of,
+    free_rage_action,
+    incoming_from,
+    numeric,
+    tainted_gain,
+)
 from spiremind.agent.mechanics.planner import (
     assess,
     early_boss_potion_action,
@@ -117,13 +125,33 @@ def _fallback_score(
     if action.kind == ActionKind.PLAY_CARD:
         value += 15
         if state.combat:
+            evaluated_rows = ((memory.assessment if memory else None) or {}).get("evaluated_actions", [])
+            eval_row = next(
+                (row for row in evaluated_rows if row.get("action_id") == action.id),
+                None,
+            )
+            if eval_row and eval_row.get("verified_lethal"):
+                value += 200
+            if eval_row:
+                net_harm = max(
+                    0,
+                    (eval_row.get("hp_loss") or 0)
+                    + max(0, eval_row.get("tainted_incoming_increase") or 0)
+                    - (eval_row.get("heal") or 0),
+                )
+                if net_harm > 0:
+                    value -= 15 + net_harm * 6
             card = next((c for c in state.combat.hand if action.card_id in {c.id, c.ref}), None)
             if card and ("block" in card.text.lower() or "格挡" in card.text):
                 value += 15 if unblocked_damage else -10
             if card:
                 values = card.values.unpack()
                 block = values.get("CalculatedBlock", values.get("Block", 0))
-                damage = values.get("CalculatedDamage", values.get("Damage", 0))
+                damage = (
+                    eval_row["hp_damage"]
+                    if eval_row and isinstance(eval_row.get("hp_damage"), (int, float))
+                    else values.get("CalculatedDamage", values.get("Damage", 0))
+                )
                 if isinstance(block, (int, float)):
                     value += min(max(block, 0), unblocked_damage) * 2
                 if isinstance(damage, (int, float)):
@@ -301,60 +329,75 @@ class LLMStrategy:
 
 
 def assessment_view(facts: dict, legal_ids: set[str]) -> dict:
-    """Keep decision facts, omitting internal search keys and repeated zero effects."""
-    keys = {
-        "action_id",
-        "cost",
+    """Keep non-default tactical facts without repeating action_evaluations or empty search scaffolding."""
+    action_nonzero_keys = {
         "hp_loss",
         "energy_gain",
         "heal",
-        "block_gain",
         "draw",
         "rage_per_attack",
         "tainted_gain",
-        "status_effect_known",
         "self_lethal",
-        "target_ref",
-        "hp_damage",
-        "target_hp_after",
         "verified_lethal",
-        "incoming_damage_after_status",
-        "hp_after_intents",
-        "hp_after_intents_if_played",
-        "survival_effect_complete",
         "intent_reduction_estimate",
         "triggers_visible_stun",
     }
-    explicit = {
-        "cost",
-        "status_effect_known",
-        "self_lethal",
-        "verified_lethal",
-        "survival_effect_complete",
-        "target_hp_after",
+    always_keep = {
+        "incoming_attack_damage",
+        "unblocked_attack_damage",
+        "hp_after_intents_if_end_now",
+        "minimum_additional_block_to_survive",
+        "survival_status",
     }
-    result = dict(facts)
-    result.pop("action_evaluations", None)
-    result["evaluated_actions"] = [
-        {
+    skip_top = {
+        "scope",
+        "binding",
+        "action_evaluations",
+        "evaluated_actions",
+        "same_attack_twice_hp_scenario",
+        "player_strength",
+        "survival_search",
+        "damage_search",
+    }
+    result: dict = {}
+    for key, value in facts.items():
+        if key in skip_top:
+            continue
+        if key in ("visible_setup_options", "visible_self_harm_options"):
+            value = [row for row in value if row["action_id"] in legal_ids]
+        if key in always_keep:
+            if value is not None:
+                result[key] = value
+        elif value not in (None, False, 0, [], {}):
+            result[key] = value
+
+    evaluated = []
+    base_incoming = facts.get("incoming_attack_damage")
+    for row in facts.get("evaluated_actions", []):
+        if row["action_id"] not in legal_ids:
+            continue
+        compact = {
             key: value
             for key, value in row.items()
-            if key in keys and (key in explicit or value is not None and value != 0)
+            if key in action_nonzero_keys and value not in (None, False, 0)
         }
-        for row in facts.get("evaluated_actions", [])
-        if row["action_id"] in legal_ids
-    ]
-    for key in ("visible_setup_options", "visible_self_harm_options"):
-        if key in result:
-            result[key] = [row for row in result[key] if row["action_id"] in legal_ids]
-    result.pop("same_attack_twice_hp_scenario", None)
-    result.pop("player_strength", None)
-    if "survival_search" in result:
-        result["survival_search"] = {
-            key: value
-            for key, value in result["survival_search"].items()
-            if key in {"transition_limit", "truncated", "optimal", "skipped"}
-        }
+        for hp_key in ("hp_after_intents", "hp_after_intents_if_played"):
+            if row.get(hp_key) is not None:
+                compact[hp_key] = row[hp_key]
+        after_status = row.get("incoming_damage_after_status")
+        if after_status is not None and after_status != base_incoming:
+            compact["incoming_damage_after_status"] = after_status
+        if not row.get("status_effect_known", True):
+            compact["status_effect_known"] = False
+        if compact:
+            evaluated.append({"action_id": row["action_id"], **compact})
+    if evaluated:
+        result["evaluated_actions"] = evaluated
+
+    for search_key in ("survival_search", "damage_search"):
+        search = facts.get(search_key)
+        if isinstance(search, dict) and search.get("truncated"):
+            result[search_key] = {"truncated": True, "transition_limit": search.get("transition_limit")}
     return result
 
 
@@ -427,11 +470,98 @@ class CombatStrategy(LLMStrategy):
             facts = self._assessment(state, memory)
         return facts
 
+    @staticmethod
+    def _has_meta_upside_before_lethal(state: GameState, facts: dict) -> bool:
+        if not state.combat:
+            return False
+        lethal_ids = set(facts.get("verified_lethal_plan") or ())
+        rows = {row["action_id"]: row for row in facts.get("evaluated_actions", [])}
+        cards = {card.ref: card for card in state.combat.hand}
+        meta_markers = (
+            "max hp",
+            "maximum hp",
+            "最大生命",
+            "gold",
+            "金币",
+            "upgrade",
+            "升级",
+            "potion",
+            "药水",
+            "permanent",
+            "永久",
+        )
+        heal_markers = ("heal", "回复", "恢复")
+        for candidate in state.legal_actions:
+            if candidate.kind != ActionKind.PLAY_CARD or candidate.id in lethal_ids:
+                continue
+            card = cards.get(candidate.card_id)
+            row = rows.get(candidate.id, {})
+            if not card or row.get("self_lethal"):
+                continue
+            if (row.get("heal") or 0) > 0:
+                return True
+            text = re.sub(r"\[[^\]]*\]", "", card.text or "").lower()
+            if any(marker in text for marker in meta_markers) or any(
+                marker in text for marker in heal_markers
+            ):
+                return True
+        return False
+
+    def _card_block_covers_potion(self, state: GameState, facts: dict) -> bool:
+        combat = state.combat
+        if not combat:
+            return False
+        danger = facts.get("hp_after_intents_if_end_now", 1) <= 0
+        if danger:
+            needed = facts.get("minimum_additional_block_to_survive") or 1
+        else:
+            threshold = state.run.max_hp * self.settings.boss_potion_damage_fraction
+            needed = max(1, math.ceil(facts.get("unblocked_attack_damage", 0) - threshold + 1e-9))
+        rows = {row["action_id"]: row for row in facts.get("evaluated_actions", [])}
+        cards = {card.ref: card for card in combat.hand}
+        for candidate in state.legal_actions:
+            if candidate.kind != ActionKind.PLAY_CARD:
+                continue
+            card = cards.get(candidate.card_id)
+            row = rows.get(candidate.id, {})
+            if (
+                not card
+                or row.get("self_lethal")
+                or not isinstance(card.cost, int)
+                or not 0 <= card.cost <= combat.energy
+                or tainted_gain(card) != 0
+            ):
+                continue
+            vals = facts_of(card.values)
+            if (numeric(vals.get("HpLoss")) or 0) > 0:
+                continue
+            live_block = math.floor(max(0, numeric(vals.get("CalculatedBlock", vals.get("Block"))) or 0))
+            if live_block >= needed:
+                return True
+        return False
+
     def _guard_decision(self, state: GameState, facts: dict) -> Decision | None:
         """Deterministic combat rules that are provable from visible facts; otherwise defer to the model."""
         forced = forced_survival_action(state, facts, self.settings.boss_potion_damage_fraction)
         if forced:
             action, rule = forced
+            by_id = {candidate.id: candidate for candidate in state.legal_actions}
+            uses_potion = action.kind == ActionKind.USE_POTION or (
+                rule == "follow_visible_survival_plan"
+                and any(
+                    by_id.get(step) is not None and by_id[step].kind == ActionKind.USE_POTION
+                    for step in (facts.get("visible_survival_plan") or ())
+                )
+            )
+            if (
+                self.provider is not None
+                and rule in {"take_verified_lethal", "follow_verified_lethal_plan"}
+                and facts.get("hp_after_intents_if_end_now", 0) > 0
+                and self._has_meta_upside_before_lethal(state, facts)
+            ):
+                return None
+            if self.provider is not None and uses_potion and self._card_block_covers_potion(state, facts):
+                return None
             return Decision(
                 action=action,
                 policy_rule=rule,
@@ -470,7 +600,11 @@ class CombatStrategy(LLMStrategy):
         return None
 
     async def decide(self, state: GameState, memory: MemoryContext | None) -> Decision:
-        forced_selection = forced_combat_selection_action(state) if self.settings.combat_guards else None
+        forced_selection = (
+            forced_combat_selection_action(state, allow_ethereal_skip=self.provider is not None)
+            if self.settings.combat_guards
+            else None
+        )
         if forced_selection:
             action, rule = forced_selection
             return Decision(

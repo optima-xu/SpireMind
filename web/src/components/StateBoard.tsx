@@ -53,29 +53,53 @@ export function StateBoard({ state, decision, combatAssessment }: StateBoardProp
   const [modalKind, setModalKind] = useState<"deck" | "relics" | null>(null);
 
   const assessmentMap = useMemo(() => {
-    const byCardRef = new Map<string, Record<string, unknown>>();
+    const byCardKey = new Map<string, Record<string, unknown>>();
     const evalRows = combatAssessment?.evaluated_actions;
     if (Array.isArray(evalRows)) {
       for (const row of evalRows) {
         if (row && typeof row === "object") {
           const rec = row as Record<string, unknown>;
-          const cardId = typeof rec.card_id === "string" ? rec.card_id : null;
-          if (cardId) byCardRef.set(cardId, rec);
+          const cardRef = typeof rec.card_ref === "string" && rec.card_ref ? rec.card_ref : null;
+          const cardId = typeof rec.card_id === "string" && rec.card_id ? rec.card_id : null;
+          const key = cardRef ?? cardId;
+          if (key) byCardKey.set(key, rec);
         }
       }
     }
-    return byCardRef;
+    return byCardKey;
   }, [combatAssessment]);
 
   const excludedReasons = useMemo(() => {
     const map = new Map<string, string>();
-    if (decision?.excluded) {
-      for (const [key, val] of Object.entries(decision.excluded)) {
-        map.set(key, val);
+    if (!decision?.excluded) return map;
+    const actionToCardKey = new Map<string, string>();
+    const evalRows = combatAssessment?.evaluated_actions;
+    if (Array.isArray(evalRows)) {
+      for (const row of evalRows) {
+        if (row && typeof row === "object") {
+          const rec = row as Record<string, unknown>;
+          const actionId = typeof rec.action_id === "string" ? rec.action_id : null;
+          const cardRef = typeof rec.card_ref === "string" && rec.card_ref ? rec.card_ref : null;
+          const cardId = typeof rec.card_id === "string" && rec.card_id ? rec.card_id : null;
+          const cardKey = cardRef ?? cardId;
+          if (actionId && cardKey) actionToCardKey.set(actionId, cardKey);
+        }
       }
     }
+    if (state?.legal_actions) {
+      for (const act of state.legal_actions) {
+        if (act.id && act.card_id && !actionToCardKey.has(act.id)) {
+          actionToCardKey.set(act.id, act.card_id);
+        }
+      }
+    }
+    for (const [key, val] of Object.entries(decision.excluded)) {
+      map.set(key, val);
+      const cardKey = actionToCardKey.get(key);
+      if (cardKey) map.set(cardKey, val);
+    }
     return map;
-  }, [decision]);
+  }, [decision, combatAssessment, state?.legal_actions]);
 
   if (!state) {
     return (
@@ -337,10 +361,10 @@ export function StateBoard({ state, decision, combatAssessment }: StateBoardProp
             </h4>
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
               {state.combat.hand.map((card, idx) => {
-                const evalRow = assessmentMap.get(card.ref);
+                const cardKey = card.ref || card.id;
+                const evalRow = assessmentMap.get(cardKey);
                 const selfLethal = Boolean(evalRow?.self_lethal);
-                const excludedMsg =
-                  excludedReasons.get(card.ref) || excludedReasons.get(card.id) || "";
+                const excludedMsg = excludedReasons.get(cardKey) ?? "";
                 const isChosen =
                   Boolean(chosenCardId) && (card.ref === chosenCardId || card.id === chosenCardId);
                 return (

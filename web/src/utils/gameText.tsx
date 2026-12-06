@@ -1,21 +1,4 @@
 import type { ReactNode } from "react";
-import type { PublicFactsValue } from "../types";
-
-export function unpackFacts(value: PublicFactsValue): Record<string, unknown> {
-  if (!value) return {};
-  if (typeof value === "object" && "encoded" in value && typeof value.encoded === "string") {
-    try {
-      const parsed = JSON.parse(value.encoded);
-      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-    } catch {
-      return {};
-    }
-  }
-  if (typeof value === "object") {
-    return value as Record<string, unknown>;
-  }
-  return {};
-}
 
 const COLOR_MAP: Record<string, string> = {
   gold: "text-amber-300 font-semibold",
@@ -42,7 +25,6 @@ interface Segment {
 
 function tokenizeGameText(raw: string): Segment[] {
   const normalized = raw.replace(/\r\n/g, "\n");
-  const tagRegex = /\[(\/?[a-zA-Z0-9_=-]+)\]([\s\S]*?\[\/img\])?|\[img\]([\s\S]*?)\[\/img\]/g;
   const imgRegex = /\[img\]([^[]*?)\[\/img\]/gi;
 
   // Replace [img]...[/img] with lightweight symbolic markers before BBCode pass.
@@ -59,7 +41,6 @@ function tokenizeGameText(raw: string): Segment[] {
 
   // Simple open/close BBCode scanner for [tag] and [/tag]
   const simpleTagRe = /\[(\/?)([a-zA-Z0-9_]+)(?:=[^\]]*)?\]/g;
-  void tagRegex;
 
   let match: RegExpExecArray | null;
   while ((match = simpleTagRe.exec(pretokenized)) !== null) {

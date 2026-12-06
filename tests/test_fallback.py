@@ -143,3 +143,73 @@ def test_low_hp_fallback_ignores_a_dead_enemy_intent() -> None:
     )
 
     assert conservative_choice(current, MEMORY).action == end
+
+
+def test_fallback_avoids_pointless_bloodletting_and_prefers_multihit_damage() -> None:
+    from spiremind.agent.mechanics.planner import assess
+
+    bloodletting = Card(
+        id="bloodletting",
+        ref="c:blood",
+        type="skill",
+        cost=0,
+        text="Lose 3 HP. Gain 2 Energy.",
+        values=PublicFacts.of({"HpLoss": 3, "Energy": 2}),
+    )
+    enemy = Enemy(id="slime", ref="e0", hp=20, max_hp=20, intents=(Intent(type="Buff"),))
+    blood_state = GameState(
+        scene=Scene.COMBAT,
+        run=RunState(id="run", hp=50, max_hp=80),
+        combat=CombatState(energy=1, hand=(bloodletting,), enemies=(enemy,)),
+        legal_actions=(
+            Action(id="play:blood", decision_id="d", kind=ActionKind.PLAY_CARD, card_id="c:blood"),
+            Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+        ),
+        revision=1,
+        decision_id="d",
+        game_version="v0.111.0",
+    )
+    mem = MemoryContext(run={}, working={}, assessment=assess(blood_state))
+    assert conservative_choice(blood_state, mem).action.id == "end"
+
+    twin = Card(
+        id="twin_strike",
+        ref="c:twin",
+        type="attack",
+        cost=1,
+        text="Deal 5 damage twice.",
+        values=PublicFacts.of({"Damage": 5, "Repeat": 2}),
+    )
+    strike = Card(
+        id="strike_ironclad",
+        ref="c:strike",
+        type="attack",
+        cost=1,
+        text="Deal 6 damage.",
+        values=PublicFacts.of({"Damage": 6}),
+    )
+    hit_state = blood_state.model_copy(
+        update={
+            "combat": CombatState(energy=1, hand=(twin, strike), enemies=(enemy,)),
+            "legal_actions": (
+                Action(
+                    id="play:strike",
+                    decision_id="d",
+                    kind=ActionKind.PLAY_CARD,
+                    card_id="c:strike",
+                    target_id="e0",
+                ),
+                Action(
+                    id="play:twin",
+                    decision_id="d",
+                    kind=ActionKind.PLAY_CARD,
+                    card_id="c:twin",
+                    target_id="e0",
+                ),
+                Action(id="end", decision_id="d", kind=ActionKind.END_TURN),
+            ),
+        }
+    )
+    hit_mem = MemoryContext(run={}, working={}, assessment=assess(hit_state))
+    assert conservative_choice(hit_state, hit_mem).action.id == "play:twin"
+    assert conservative_choice(hit_state, None, combat_guards=False).action.id in {"play:strike", "play:twin"}

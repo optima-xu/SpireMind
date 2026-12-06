@@ -332,3 +332,13 @@ async def test_start_overrides_apply_only_to_the_current_run(tmp_path: Path):
 
     assert session.config is cfg
     assert session.status == "idle"
+
+
+def test_example_config_and_deepseek_preset_use_configured_model_and_auto_calculator() -> None:
+    from spiremind.config import PROVIDER_PRESETS
+
+    cfg = load_config(Path("config.example.toml"), env_path=Path("nonexistent.env"))
+    assert cfg.model.model == "deepseek-v4-flash-1017"
+    assert cfg.model.calculator_mode == "auto"
+    assert PROVIDER_PRESETS["deepseek"]["model"] == "deepseek-v4-flash-1017"
+    assert PROVIDER_PRESETS["deepseek"]["calculator_mode"] == "auto"
